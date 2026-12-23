@@ -1,6 +1,9 @@
 const $ = (id) => document.getElementById(id);
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 const FULL_TRACK_TAPS = 120; // taps needed to drive the whole track
+const SKIN_COLORS = {
+  "rookie-red": "#e5383b", "neon-green": "#39ff14", "midnight-blue": "#1b2a6b", "solid-gold": "#d4a017",
+};
 const MESSAGES = {
   database_unavailable: "The game database is down. Try again in a moment.",
   cheat_suspected: "Score rejected: nobody taps that fast.",
@@ -46,8 +49,21 @@ async function retrying(call) {
   }
 }
 
-const setStatus = (text) => { $("status").textContent = text; };
-const drive = (slot, count) => $(`car-${slot}`).style.setProperty("--go", Math.min(count / FULL_TRACK_TAPS, 1));
+function setStatus(text, isResult = false) {
+  $("status").textContent = text;
+  $("status").classList.toggle("result", isResult);
+}
+
+function drive(slot, count) {
+  $(`run-${slot}`).style.transform = `translateX(${Math.min(count / FULL_TRACK_TAPS, 1) * 100}%)`;
+  $(`score-${slot}`).textContent = count || "";
+}
+
+// One more red light per second of countdown, then all green.
+function setLights(secondsLeft) {
+  $("lights").classList.toggle("go", secondsLeft === 0);
+  [...$("lights").children].forEach((light, i) => light.classList.toggle("red", i <= 3 - secondsLeft));
+}
 
 async function refreshBoard() {
   try {
@@ -69,7 +85,13 @@ async function refreshBoard() {
 async function refreshGarage() {
   try {
     const { coins, skins } = await api(`/players/${player}`);
-    $("garage").textContent = `${player}: ${coins} coins, skins: ${skins.join(", ")}`;
+    $("garage").replaceChildren(`${player}: ${coins.toLocaleString()} coins`, ...skins.map((skin) => {
+      const swatch = Object.assign(document.createElement("span"), { className: "skin", title: skin });
+      swatch.style.background = SKIN_COLORS[skin];
+      swatch.setAttribute("role", "img");
+      swatch.setAttribute("aria-label", `${skin} skin`);
+      return swatch;
+    }));
   } catch { /* new players have no garage yet */ }
 }
 
@@ -109,19 +131,29 @@ async function runRound(match, me) {
   setStatus("Opponent found. Tap the button or press Space as fast as you can.");
   $("join").hidden = true;
   $("tap").hidden = false;
+  $("lights").classList.add("on");
   for (let now; (now = performance.now()) < endsAt; await sleep(50)) {
     if (now < startsAt) {
-      $("clock").textContent = `Starts in ${Math.ceil((startsAt - now) / 1000)}`;
+      const seconds = Math.ceil((startsAt - now) / 1000);
+      $("taps").textContent = seconds;
+      $("clock").textContent = "Get ready";
+      setLights(seconds);
       continue;
     }
     if ($("tap").disabled) {
       $("tap").disabled = false;
-      $("tap").focus();
+      $("tap").focus({ preventScroll: true });
+      $("taps").textContent = taps;
+      setLights(0);
+      setTimeout(() => $("lights").classList.remove("on"), 500);
+      $("timebar").animate([{ transform: `scaleX(${(endsAt - now) / match.round_ms})` }, { transform: "scaleX(0)" }],
+        { duration: endsAt - now });
     }
     $("clock").textContent = `${((endsAt - now) / 1000).toFixed(1)}s left`;
     drive(me.slot, taps);
   }
   $("tap").disabled = true;
+  $("tap").classList.remove("pressed");
   $("clock").textContent = "Time!";
 }
 
@@ -131,14 +163,14 @@ async function race() {
   document.body.classList.remove("settled");
   for (const slot of ["p1", "p2"]) {
     drive(slot, 0);
-    $(`score-${slot}`).textContent = "";
+    $(`lane-${slot}`).classList.remove("won");
   }
 
   let match = await api("/match", { player });
   const { id, slot, token } = match;
   showPlayers(match);
   if (match.status === "waiting") {
-    setStatus("Waiting for an opponent. Open this page in a second tab to race yourself.");
+    setStatus("Waiting for an opponent. Open this page in a second window to race yourself.");
     match = await poll(id, (m) => m.status !== "waiting");
     if (match.status === "expired") {
       setStatus("The lobby timed out. Find a new race.");
@@ -161,11 +193,13 @@ async function race() {
   document.body.classList.add("settled");
   for (const s of ["p1", "p2"]) {
     drive(s, match.scores[s]);
-    $(`score-${s}`).textContent = `${match.scores[s]} taps`;
+    $(`score-${s}`).textContent = match.scores[s];
+    $(`lane-${s}`).classList.toggle("won", match.winner === s);
   }
   const result = match.winner === "draw" ? "It's a draw."
     : match.winner === slot ? "You win! +50 coins." : `${match.players[match.winner]} wins.`;
-  setStatus(problem && match.scores[slot] !== taps ? `${result} ${problem}` : result);
+  setStatus(problem && match.scores[slot] !== taps ? `${result} ${problem}` : result, true);
+  await sleep(900); // someone still mashing must not hit "Race again" by accident
 }
 
 $("join").addEventListener("submit", async (event) => {
@@ -173,12 +207,14 @@ $("join").addEventListener("submit", async (event) => {
   player = $("player").value;
   sessionStorage.setItem("player", player); // per tab, so two tabs are two drivers
   $("find").disabled = $("player").disabled = true;
+  $("find").textContent = "Waiting…";
   try {
     await race();
   } catch (err) {
     setStatus(err.message);
   }
   $("tap").hidden = $("tap").disabled = true;
+  $("lights").classList.remove("on");
   $("join").hidden = false;
   $("find").disabled = $("player").disabled = false;
   $("find").textContent = "Race again";
@@ -190,7 +226,14 @@ function tap() {
   if ($("tap").disabled) return;
   $("taps").textContent = ++taps;
 }
-$("tap").addEventListener("pointerdown", tap);
+$("tap").addEventListener("pointerdown", (event) => {
+  if (event.button !== 0) return;
+  $("tap").classList.add("pressed");
+  tap();
+});
+for (const type of ["pointerup", "pointercancel", "pointerleave"]) {
+  $("tap").addEventListener(type, () => $("tap").classList.remove("pressed"));
+}
 $("tap").addEventListener("keydown", (event) => {
   if (event.code !== "Space" && event.code !== "Enter") return;
   event.preventDefault();

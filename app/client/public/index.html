@@ -2,7 +2,8 @@
 <html lang="en">
 <head>
   <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="theme-color" content="#f4f1ea">
   <title>Tap Race</title>
   <link rel="icon" href="car.svg">
   <link rel="stylesheet" href="style.css">
@@ -14,22 +15,34 @@
   </header>
 
   <main>
-    <section class="race" aria-label="Race">
+    <section aria-label="Race">
       <div class="track">
-        <div class="lane"><span class="name" id="name-p1">Lane 1</span><i class="car" id="car-p1"></i><b id="score-p1"></b></div>
-        <div class="lane"><span class="name" id="name-p2">Lane 2</span><i class="car p2" id="car-p2"></i><b id="score-p2"></b></div>
+        <div class="lane" id="lane-p1">
+          <span class="name" id="name-p1">Lane 1</span><span class="flag">Winner</span><b id="score-p1"></b>
+          <div class="run" id="run-p1"><i class="car"></i></div>
+        </div>
+        <div class="lane" id="lane-p2">
+          <span class="name" id="name-p2">Lane 2</span><span class="flag">Winner</span><b id="score-p2"></b>
+          <div class="run" id="run-p2"><i class="car p2"></i></div>
+        </div>
+        <div class="lights" id="lights" aria-hidden="true"><i></i><i></i><i></i></div>
       </div>
 
-      <p id="status" role="status">Pick a name and find an opponent. Playing alone? Open a second tab.</p>
+      <p id="status" role="status">Pick a name and find an opponent. Playing alone? Open a second window.</p>
 
-      <form id="join">
-        <label for="player">Driver name</label>
-        <input id="player" required maxlength="20" pattern="[A-Za-z0-9_\-]+" autocomplete="off"
-               title="Letters, numbers, - and _ only">
-        <button id="find">Find a race</button>
-      </form>
+      <div class="controls">
+        <form id="join">
+          <label for="player">Driver name</label>
+          <input id="player" required maxlength="20" pattern="[A-Za-z0-9_\-]+" autocomplete="off"
+                 autocapitalize="none" autocorrect="off" spellcheck="false" enterkeyhint="go"
+                 title="Letters, numbers, - and _ only">
+          <button id="find">Find a race</button>
+        </form>
 
-      <button id="tap" type="button" hidden disabled><span id="taps">0</span><small id="clock">Get ready</small></button>
+        <button id="tap" type="button" hidden disabled>
+          <i id="timebar"></i><span id="taps">0</span><small id="clock">Get ready</small>
+        </button>
+      </div>
     </section>
 
     <section class="board" aria-labelledby="board-title">

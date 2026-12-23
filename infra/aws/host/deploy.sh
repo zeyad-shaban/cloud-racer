@@ -30,8 +30,8 @@ start_tunnel() { # with a token: your own Cloudflare domain. Without: a free try
 }
 
 aws ecr get-login-password | docker login --username AWS --password-stdin "$REGISTRY" 2>/dev/null
-docker pull -q "$REGISTRY/cloud-racer-backend:$1"
-docker pull -q "$REGISTRY/cloud-racer-frontend:$1"
+docker pull -q "$REGISTRY/cloud-racer-backend:$1" >/dev/null
+docker pull -q "$REGISTRY/cloud-racer-frontend:$1" >/dev/null
 
 previous=$(cat current 2>/dev/null || true)
 start "$1"

@@ -75,60 +75,28 @@ docker compose run --rm -u 0 -v "$PWD/app/server:/src" -w /src backend \
 ```
 
 ## Deploy to AWS
-Two images, plus the stock `mongo:7` image for the database:
+One CloudFormation stack (`infra/aws/template.yaml`) builds everything: network, three servers, S3, ECR, IAM users and groups, the GitHub deploy role, the upload alert, monitoring and the budget.
 
-| Image | Port | Environment |
-|---|---|---|
-| `cloud-racer-backend` (Flask + gunicorn) | 5000 | The backend and image storage sections of `.env.example` |
-| `cloud-racer-frontend` (nginx: page + API proxy) | 80 | `BACKEND_URL` (default `http://backend:5000`, no trailing slash), `MAX_UPLOAD_MB` (default 11) |
-
-**1. Build and push to ECR** (from a machine with Docker and AWS CLI access):
+**1. Create the stack.** Needs Docker, GitHub CLI and AWS CLI v2:
 ```bash
-export AWS_REGION=us-east-1
-export REGISTRY=$(aws sts get-caller-identity --query Account --output text).dkr.ecr.$AWS_REGION.amazonaws.com
-aws ecr get-login-password | docker login --username AWS --password-stdin $REGISTRY
-
-for part in backend:server frontend:client; do
-  image=cloud-racer-${part%%:*}
-  aws ecr create-repository --repository-name $image --tags Key=Project,Value=gamebackend   # first time only
-  docker build --platform linux/amd64 -t $REGISTRY/$image:latest app/${part##*:}
-  docker push $REGISTRY/$image:latest
-done
+aws login                                   # temporary credentials, no access keys
+SUFFIX=<something-unique> infra/aws/up.sh   # run it again after changing the template
 ```
+SSH to the jump server is only open to the address you run this from. Set `TEAM_CIDR` to use another one.
 
-**2. Start MongoDB on `game-db`.** The private subnet has no internet access, so install Docker and pull `mongo:7` before moving the instance there:
+**2. Connect GitHub.** Save the `DeployRoleArn` output as the repository secret `AWS_DEPLOY_ROLE_ARN`.
+
+**3. Deploy.** Every push to `main` runs the tests, pushes both images to ECR and updates `game-api`. If the new version is unhealthy, the server goes back to the previous one.
+
+**Find the public address.** Without a Cloudflare account, the tunnel gets a free `trycloudflare.com` address that changes when it restarts. On `game-api`: `sudo docker logs tunnel 2>&1 | grep trycloudflare.com`. To use your own domain, save its tunnel token in `/opt/cloud-racer/tunnel.token` and run `sudo docker rm -f tunnel` before the next deployment.
+
+**Reach the servers** through the jump server:
 ```bash
-docker run -d --name mongo --restart always -p 27017:27017 -v mongo-data:/data/db mongo:7
+ssh-add ~/.ssh/gamebackend
+ssh -J ec2-user@<JumpServerIp> ec2-user@10.0.2.10   # game-db
 ```
-This MongoDB has no password. `sg-db` must allow 27017 from `sg-gamesrv` only.
 
-**3. Create the S3 bucket and give `game-api` access through IAM.** No AWS keys are stored anywhere:
-- Create a bucket in `us-east-1` and keep "Block all public access" on. The backend serves the pictures.
-- Put the bucket name in `infra/policies/game-api-avatars.json` and create an IAM policy from it. It only allows reading and writing `avatars/*`.
-- Create an EC2 role with that policy plus `AmazonEC2ContainerRegistryReadOnly`, and attach it to `game-api`.
-- Let containers use the role: `aws ec2 modify-instance-metadata-options --instance-id <id> --http-tokens required --http-put-response-hop-limit 2`
-
-On `game-api`, create `backend.env`:
-```
-MONGO_URI=mongodb://<game-db-private-ip>:27017
-S3_REGION=us-east-1
-S3_BUCKET=<your-bucket>
-```
-Leaving out `S3_ENDPOINT_URL` selects AWS S3, and leaving out the AWS keys selects the IAM role.
-
-**4. Start both containers on `game-api`.** Set `AWS_REGION` and `REGISTRY` and log in to ECR as in step 1, then:
+**Clean up.** Deletes everything, including all game data:
 ```bash
-docker network create race
-docker run -d --name backend --restart always --network race \
-  --env-file backend.env $REGISTRY/cloud-racer-backend:latest
-docker run -d --name frontend --restart always --network race \
-  -p 127.0.0.1:80:80 $REGISTRY/cloud-racer-frontend:latest
-curl http://localhost/health       # {"status":"ok"}
-curl http://localhost/leaderboard  # also proves the database connection
+SUFFIX=<same> infra/aws/down.sh
 ```
-
-**5. Expose it.** Point the Cloudflare Tunnel at `http://localhost:80`. No inbound 80/443 rule is needed.
-
-**Update:** push new images, `docker pull` them on `game-api`, `docker rm -f backend frontend`, then repeat the two `docker run` commands.
-
-**Clean up:** terminate the instances, empty and delete the S3 bucket, and delete both ECR repositories (`aws ecr delete-repository --force --repository-name <name>`).

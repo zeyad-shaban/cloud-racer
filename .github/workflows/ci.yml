@@ -1,0 +1,71 @@
+name: CI/CD
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - name: Create .env with throwaway keys
+        run: |
+          sed -e "s/^AWS_ACCESS_KEY_ID=$/&GK$(openssl rand -hex 16)/" \
+              -e "s/^AWS_SECRET_ACCESS_KEY=$/&$(openssl rand -hex 32)/" \
+              -e "s/^GARAGE_RPC_SECRET=$/&$(openssl rand -hex 32)/" .env.example > .env
+      - name: Start the whole game
+        run: docker compose up -d --build
+      - name: Smoke test
+        run: |
+          curl -fsS --retry 20 --retry-delay 2 --retry-all-errors http://localhost:8080/health
+          curl -fsS http://localhost:8080/leaderboard
+          curl -fsS http://localhost:8080/ | grep "<title>Tap Race</title>"
+      - name: Backend tests
+        run: |
+          docker compose run --rm -u 0 -v "$PWD/app/server:/src" -w /src backend \
+            sh -c "pip install -q pytest && python -m pytest -v -p no:cacheprovider"
+      - if: failure()
+        run: docker compose logs
+
+  deploy:
+    needs: test
+    if: github.event_name == 'push'
+    runs-on: ubuntu-latest
+    concurrency: deploy
+    permissions:
+      contents: read
+      id-token: write # to get short-lived AWS credentials, no stored keys
+    env:
+      AWS_REGION: us-east-1
+    steps:
+      - uses: actions/checkout@v7
+      - uses: aws-actions/configure-aws-credentials@v6
+        with:
+          role-to-assume: ${{ secrets.AWS_DEPLOY_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+          mask-aws-account-id: true
+      - id: ecr
+        uses: aws-actions/amazon-ecr-login@v2
+      - name: Build and push both images
+        run: |
+          for part in backend:server frontend:client; do
+            image=${{ steps.ecr.outputs.registry }}/cloud-racer-${part%%:*}:$GITHUB_SHA
+            docker build -t "$image" "app/${part##*:}"
+            docker push -q "$image"
+          done
+      - name: Deploy to game-api
+        run: |
+          id=$(aws ssm send-command --document-name gamebackend-deploy --parameters "Tag=$GITHUB_SHA" \
+            --targets Key=tag:Name,Values=game-api --query Command.CommandId --output text)
+          for _ in $(seq 60); do
+            sleep 5
+            status=$(aws ssm list-command-invocations --command-id "$id" --query 'CommandInvocations[0].Status' --output text)
+            case $status in Success|Failed|Cancelled|TimedOut) break ;; esac
+          done
+          aws ssm list-command-invocations --command-id "$id" --details \
+            --query 'CommandInvocations[0].CommandPlugins[0].Output' --output text
+          [ "$status" = Success ]

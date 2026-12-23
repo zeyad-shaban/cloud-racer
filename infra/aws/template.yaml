@@ -1,0 +1,569 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: Tap Race game backend (ECE4307 case study 19). One stack, one region, no NAT.
+
+Parameters:
+  AssetsBucketName: { Type: String }
+  OpsBucketName: { Type: String }
+  SshPublicKey: { Type: String }
+  TeamCidr: { Type: String, Description: "Only this address can SSH to the jump server, e.g. 1.2.3.4/32" }
+  GitHubSubject: { Type: String, Description: "OIDC subject allowed to deploy (repo and branch)" }
+  AmiId:
+    Type: AWS::SSM::Parameter::Value<AWS::EC2::Image::Id>
+    Default: /aws/service/ami-amazon-linux-latest/al2023-ami-kernel-default-x86_64
+
+Resources:
+  # ---------------------------------------------------------------- Network
+  Vpc:
+    Type: AWS::EC2::VPC
+    Properties:
+      CidrBlock: 10.0.0.0/16
+      EnableDnsHostnames: true
+      Tags: [{ Key: Name, Value: gamebackend-vpc }]
+  InternetGateway:
+    Type: AWS::EC2::InternetGateway
+    Properties:
+      Tags: [{ Key: Name, Value: gamebackend-igw }]
+  GatewayAttachment:
+    Type: AWS::EC2::VPCGatewayAttachment
+    Properties: { VpcId: !Ref Vpc, InternetGatewayId: !Ref InternetGateway }
+  PublicSubnet:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref Vpc
+      CidrBlock: 10.0.1.0/24
+      AvailabilityZone: !Select [0, !GetAZs ""]
+      MapPublicIpOnLaunch: true
+      Tags: [{ Key: Name, Value: gamebackend-public }]
+  PrivateSubnet:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref Vpc
+      CidrBlock: 10.0.2.0/24
+      AvailabilityZone: !Select [0, !GetAZs ""]
+      Tags: [{ Key: Name, Value: gamebackend-private }]
+  PublicRoutes:
+    Type: AWS::EC2::RouteTable
+    Properties:
+      VpcId: !Ref Vpc
+      Tags: [{ Key: Name, Value: gamebackend-public }]
+  InternetRoute:
+    Type: AWS::EC2::Route
+    DependsOn: GatewayAttachment
+    Properties:
+      RouteTableId: !Ref PublicRoutes
+      DestinationCidrBlock: 0.0.0.0/0
+      GatewayId: !Ref InternetGateway
+  PublicRoutesAssociation:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties: { SubnetId: !Ref PublicSubnet, RouteTableId: !Ref PublicRoutes }
+  PrivateRoutes:
+    Type: AWS::EC2::RouteTable
+    Properties:
+      VpcId: !Ref Vpc
+      Tags: [{ Key: Name, Value: gamebackend-private }]
+  PrivateRoutesAssociation:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties: { SubnetId: !Ref PrivateSubnet, RouteTableId: !Ref PrivateRoutes }
+  # Free. Gives the private subnet S3 (and the Amazon Linux package repos on it), but no internet.
+  S3Endpoint:
+    Type: AWS::EC2::VPCEndpoint
+    Properties:
+      VpcId: !Ref Vpc
+      ServiceName: !Sub com.amazonaws.${AWS::Region}.s3
+      RouteTableIds: [!Ref PublicRoutes, !Ref PrivateRoutes]
+
+  # ---------------------------------------------------------------- Firewalls
+  JumpSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupName: gamebackend-jump
+      GroupDescription: SSH from the team only
+      VpcId: !Ref Vpc
+      SecurityGroupIngress:
+        - { IpProtocol: tcp, FromPort: 22, ToPort: 22, CidrIp: !Ref TeamCidr, Description: Team SSH }
+      Tags: [{ Key: Name, Value: sg-jump }]
+  ApiSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupName: gamebackend-gamesrv
+      GroupDescription: SSH from the jump server only. Web traffic arrives through the outbound tunnel
+      VpcId: !Ref Vpc
+      SecurityGroupIngress:
+        - { IpProtocol: tcp, FromPort: 22, ToPort: 22, SourceSecurityGroupId: !Ref JumpSecurityGroup, Description: SSH from jump-server }
+      Tags: [{ Key: Name, Value: sg-gamesrv }]
+  DbSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupName: gamebackend-db
+      GroupDescription: MongoDB from game-api only, SSH from the jump server only
+      VpcId: !Ref Vpc
+      SecurityGroupIngress:
+        - { IpProtocol: tcp, FromPort: 27017, ToPort: 27017, SourceSecurityGroupId: !Ref ApiSecurityGroup, Description: MongoDB from game-api }
+        - { IpProtocol: tcp, FromPort: 22, ToPort: 22, SourceSecurityGroupId: !Ref JumpSecurityGroup, Description: SSH from jump-server }
+      Tags: [{ Key: Name, Value: sg-db }]
+
+  # ---------------------------------------------------------------- Servers
+  KeyPair:
+    Type: AWS::EC2::KeyPair
+    Properties: { KeyName: gamebackend, PublicKeyMaterial: !Ref SshPublicKey }
+
+  JumpServer:
+    Type: AWS::EC2::Instance
+    DependsOn: InternetRoute
+    Properties:
+      InstanceType: t3.micro
+      ImageId: !Ref AmiId
+      KeyName: !Ref KeyPair
+      IamInstanceProfile: !Ref JumpProfile
+      SubnetId: !Ref PublicSubnet
+      SecurityGroupIds: [!Ref JumpSecurityGroup]
+      BlockDeviceMappings:
+        - DeviceName: /dev/xvda
+          Ebs: { VolumeSize: 8, VolumeType: gp3, Encrypted: true }
+      Tags: [{ Key: Name, Value: jump-server }]
+
+  GameApi:
+    Type: AWS::EC2::Instance
+    DependsOn: InternetRoute
+    Properties:
+      InstanceType: t3.micro
+      ImageId: !Ref AmiId
+      KeyName: !Ref KeyPair
+      IamInstanceProfile: !Ref ApiProfile
+      SubnetId: !Ref PublicSubnet
+      SecurityGroupIds: [!Ref ApiSecurityGroup]
+      # Two hops, so the backend container can use the instance role instead of stored keys.
+      MetadataOptions: { HttpTokens: required, HttpPutResponseHopLimit: 2 }
+      BlockDeviceMappings:
+        - DeviceName: /dev/xvda
+          Ebs: { VolumeSize: 8, VolumeType: gp3, Encrypted: true }
+      Tags: [{ Key: Name, Value: game-api }]
+      UserData:
+        Fn::Base64: !Sub |
+          #!/bin/bash
+          set -euo pipefail
+          export AWS_DEFAULT_REGION=${AWS::Region}
+          dnf install -y -q docker
+          systemctl enable --now docker
+          mkdir -p /opt/cloud-racer && cd /opt/cloud-racer
+          cat > deploy.env <<EOF
+          REGISTRY=${AWS::AccountId}.dkr.ecr.${AWS::Region}.amazonaws.com
+          LOG_GROUP=${LogGroup}
+          AWS_DEFAULT_REGION=${AWS::Region}
+          EOF
+          until aws s3 cp --recursive s3://${OpsBucketName}/api/ . && [ -f deploy.sh ]; do sleep 10; done
+          chmod 700 deploy.sh && chmod 600 backend.env
+
+  GameDb:
+    Type: AWS::EC2::Instance
+    DependsOn: [S3Endpoint, PrivateRoutesAssociation]
+    Properties:
+      InstanceType: t3.micro
+      ImageId: !Ref AmiId
+      KeyName: !Ref KeyPair
+      IamInstanceProfile: !Ref DbProfile
+      SubnetId: !Ref PrivateSubnet
+      PrivateIpAddress: 10.0.2.10
+      SecurityGroupIds: [!Ref DbSecurityGroup]
+      MetadataOptions: { HttpTokens: required }
+      BlockDeviceMappings:
+        - DeviceName: /dev/xvda
+          Ebs: { VolumeSize: 8, VolumeType: gp3, Encrypted: true }
+      Tags: [{ Key: Name, Value: game-db }]
+      UserData:
+        Fn::Base64: !Sub |
+          #!/bin/bash
+          set -euo pipefail
+          export AWS_DEFAULT_REGION=${AWS::Region}
+          until dnf install -y -q docker; do sleep 10; done
+          systemctl enable --now docker
+          mkdir -p /opt/mongo && cd /opt/mongo
+          until aws s3 cp --recursive s3://${OpsBucketName}/db/ . && [ -f mongo.tar.gz ]; do sleep 10; done
+          chmod 600 mongo.env
+          docker load -i mongo.tar.gz && rm mongo.tar.gz
+          docker run -d --name mongo --restart always -p 27017:27017 --env-file mongo.env \
+            -v mongo-data:/data/db -v /opt/mongo/mongo-init.js:/docker-entrypoint-initdb.d/init.js:ro \
+            mongo:7 --wiredTigerCacheSizeGB 0.25
+
+  # ---------------------------------------------------------------- Server roles
+  JumpRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: gamebackend-jump
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement: [{ Effect: Allow, Principal: { Service: ec2.amazonaws.com }, Action: "sts:AssumeRole" }]
+      ManagedPolicyArns: [arn:aws:iam::aws:policy/AmazonSSMManagedInstanceCore]
+  JumpProfile:
+    Type: AWS::IAM::InstanceProfile
+    Properties: { Roles: [!Ref JumpRole] }
+  ApiRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: gamebackend-api
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement: [{ Effect: Allow, Principal: { Service: ec2.amazonaws.com }, Action: "sts:AssumeRole" }]
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/AmazonSSMManagedInstanceCore
+        - arn:aws:iam::aws:policy/AmazonEC2ContainerRegistryReadOnly
+      Policies:
+        - PolicyName: game-api
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Sid: ProfilePictures
+                Effect: Allow
+                Action: ["s3:GetObject", "s3:PutObject"]
+                Resource: !Sub arn:aws:s3:::${AssetsBucketName}/avatars/*
+              - Sid: OwnConfig
+                Effect: Allow
+                Action: s3:GetObject
+                Resource: !Sub arn:aws:s3:::${OpsBucketName}/api/*
+              - Sid: ListOwnConfig
+                Effect: Allow
+                Action: s3:ListBucket
+                Resource: !Sub arn:aws:s3:::${OpsBucketName}
+                Condition: { StringLike: { "s3:prefix": "api/*" } }
+              - Sid: ShipLogs
+                Effect: Allow
+                Action: ["logs:CreateLogStream", "logs:PutLogEvents"]
+                Resource: !GetAtt LogGroup.Arn
+  ApiProfile:
+    Type: AWS::IAM::InstanceProfile
+    Properties: { Roles: [!Ref ApiRole] }
+  DbRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: gamebackend-db
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement: [{ Effect: Allow, Principal: { Service: ec2.amazonaws.com }, Action: "sts:AssumeRole" }]
+      Policies:
+        - PolicyName: game-db
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action: s3:GetObject
+                Resource: !Sub arn:aws:s3:::${OpsBucketName}/db/*
+              - Effect: Allow
+                Action: s3:ListBucket
+                Resource: !Sub arn:aws:s3:::${OpsBucketName}
+                Condition: { StringLike: { "s3:prefix": "db/*" } }
+  DbProfile:
+    Type: AWS::IAM::InstanceProfile
+    Properties: { Roles: [!Ref DbRole] }
+
+  # ---------------------------------------------------------------- Storage and images
+  AssetsBucket:
+    Type: AWS::S3::Bucket
+    DependsOn: UploadAlertPermission
+    Properties:
+      BucketName: !Ref AssetsBucketName
+      PublicAccessBlockConfiguration:
+        { BlockPublicAcls: true, BlockPublicPolicy: true, IgnorePublicAcls: true, RestrictPublicBuckets: true }
+      NotificationConfiguration:
+        LambdaConfigurations:
+          - Event: s3:ObjectCreated:*
+            Function: !GetAtt UploadAlert.Arn
+            Filter: { S3Key: { Rules: [{ Name: prefix, Value: avatars/ }] } }
+  OpsBucket: # boot files and generated database passwords, readable only by the two servers
+    Type: AWS::S3::Bucket
+    Properties:
+      BucketName: !Ref OpsBucketName
+      PublicAccessBlockConfiguration:
+        { BlockPublicAcls: true, BlockPublicPolicy: true, IgnorePublicAcls: true, RestrictPublicBuckets: true }
+  BackendRepository:
+    Type: AWS::ECR::Repository
+    Properties:
+      RepositoryName: cloud-racer-backend
+      EmptyOnDelete: true
+      ImageScanningConfiguration: { ScanOnPush: true }
+  FrontendRepository:
+    Type: AWS::ECR::Repository
+    Properties:
+      RepositoryName: cloud-racer-frontend
+      EmptyOnDelete: true
+      ImageScanningConfiguration: { ScanOnPush: true }
+
+  # ---------------------------------------------------------------- Upload alert (bonus)
+  Alerts:
+    Type: AWS::SNS::Topic
+    Properties: { TopicName: gamebackend-alerts }
+  AlertsPolicy:
+    Type: AWS::SNS::TopicPolicy
+    Properties:
+      Topics: [!Ref Alerts]
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal: { Service: [cloudwatch.amazonaws.com, budgets.amazonaws.com] }
+            Action: sns:Publish
+            Resource: !Ref Alerts
+            Condition: { StringEquals: { "aws:SourceAccount": !Ref "AWS::AccountId" } }
+  UploadAlertRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: gamebackend-alert
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement: [{ Effect: Allow, Principal: { Service: lambda.amazonaws.com }, Action: "sts:AssumeRole" }]
+      ManagedPolicyArns: [arn:aws:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole]
+      Policies:
+        - PolicyName: publish-alerts
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement: [{ Effect: Allow, Action: "sns:Publish", Resource: !Ref Alerts }]
+  UploadAlertLogs:
+    Type: AWS::Logs::LogGroup
+    Properties: { LogGroupName: /aws/lambda/gamebackend-alert, RetentionInDays: 7 }
+  UploadAlert:
+    Type: AWS::Lambda::Function
+    DependsOn: UploadAlertLogs
+    Properties:
+      FunctionName: gamebackend-alert
+      Runtime: python3.13
+      Handler: index.handler
+      Role: !GetAtt UploadAlertRole.Arn
+      Timeout: 10
+      Environment: { Variables: { TOPIC_ARN: !Ref Alerts } }
+      Code:
+        ZipFile: |
+          import os
+          from urllib.parse import unquote_plus
+
+          import boto3
+
+          sns = boto3.client("sns")
+
+
+          def handler(event, context):
+              for record in event["Records"]:
+                  item = record["s3"]["object"]
+                  message = f"New profile picture: {unquote_plus(item['key'])} ({item['size']} bytes)"
+                  sns.publish(TopicArn=os.environ["TOPIC_ARN"], Subject="Tap Race upload", Message=message)
+                  print("alert_sent", message)
+  UploadAlertPermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      FunctionName: !Ref UploadAlert
+      Action: lambda:InvokeFunction
+      Principal: s3.amazonaws.com
+      SourceArn: !Sub arn:aws:s3:::${AssetsBucketName}
+      SourceAccount: !Ref AWS::AccountId
+
+  # ---------------------------------------------------------------- Deployment from GitHub Actions
+  GitHubOidc:
+    Type: AWS::IAM::OIDCProvider
+    Properties:
+      Url: https://token.actions.githubusercontent.com
+      ClientIdList: [sts.amazonaws.com]
+  DeployDocument: # the pipeline can run this one script, not arbitrary commands
+    Type: AWS::SSM::Document
+    Properties:
+      Name: gamebackend-deploy
+      DocumentType: Command
+      TargetType: /AWS::EC2::Instance
+      Content:
+        schemaVersion: "2.2"
+        description: Deploy one image tag to game-api
+        parameters:
+          Tag: { type: String, description: Git commit to deploy, allowedPattern: "^[0-9a-f]{40}$" }
+        mainSteps:
+          - action: aws:runShellScript
+            name: deploy
+            inputs: { timeoutSeconds: "600", runCommand: ["/opt/cloud-racer/deploy.sh {{ Tag }}"] }
+  DeployRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: github-actions-deploy
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal: { Federated: !Ref GitHubOidc }
+            Action: sts:AssumeRoleWithWebIdentity
+            Condition:
+              StringEquals:
+                token.actions.githubusercontent.com:aud: sts.amazonaws.com
+                token.actions.githubusercontent.com:sub: !Ref GitHubSubject
+      Policies:
+        - PolicyName: deploy
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - { Effect: Allow, Action: "ecr:GetAuthorizationToken", Resource: "*" }
+              - Effect: Allow
+                Action:
+                  - ecr:BatchCheckLayerAvailability
+                  - ecr:BatchGetImage
+                  - ecr:CompleteLayerUpload
+                  - ecr:GetDownloadUrlForLayer
+                  - ecr:InitiateLayerUpload
+                  - ecr:PutImage
+                  - ecr:UploadLayerPart
+                Resource: [!GetAtt BackendRepository.Arn, !GetAtt FrontendRepository.Arn]
+              - Effect: Allow
+                Action: ssm:SendCommand
+                Resource: !Sub arn:aws:ssm:${AWS::Region}:${AWS::AccountId}:document/${DeployDocument}
+              - Effect: Allow
+                Action: ssm:SendCommand
+                Resource: !Sub arn:aws:ec2:${AWS::Region}:${AWS::AccountId}:instance/*
+                Condition: { StringEquals: { "ssm:resourceTag/Name": game-api } }
+              - { Effect: Allow, Action: "ssm:ListCommandInvocations", Resource: "*" }
+
+  # ---------------------------------------------------------------- Team roles (least privilege)
+  GameApiDevGroup:
+    Type: AWS::IAM::Group
+    Properties:
+      GroupName: group-gameapi-dev
+      ManagedPolicyArns: [arn:aws:iam::aws:policy/SignInLocalDevelopmentAccess]
+      Policies:
+        - PolicyName: gameapi-dev
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - { Effect: Allow, Action: "s3:ListBucket", Resource: !Sub "arn:aws:s3:::${AssetsBucketName}" }
+              - Effect: Allow
+                Action: ["s3:GetObject", "s3:PutObject"]
+                Resource: !Sub arn:aws:s3:::${AssetsBucketName}/*
+              - Effect: Allow
+                Action: ["logs:CreateLogStream", "logs:PutLogEvents", "logs:GetLogEvents", "logs:FilterLogEvents", "logs:DescribeLogStreams"]
+                Resource: !GetAtt LogGroup.Arn
+              - Effect: Allow
+                Action: ssm:StartSession
+                Resource: !Sub arn:aws:ec2:${AWS::Region}:${AWS::AccountId}:instance/*
+                Condition: { StringEquals: { "ssm:resourceTag/Name": game-api } }
+              - Effect: Allow
+                Action: ssm:StartSession
+                Resource: !Sub arn:aws:ssm:${AWS::Region}:${AWS::AccountId}:document/SSM-SessionManagerRunShell
+              - Effect: Allow
+                Action: ["ssm:TerminateSession", "ssm:ResumeSession"]
+                Resource: arn:aws:ssm:*:*:session/${aws:username}-*
+  LiveOpsGroup:
+    Type: AWS::IAM::Group
+    Properties:
+      GroupName: group-liveops
+      ManagedPolicyArns: [arn:aws:iam::aws:policy/SignInLocalDevelopmentAccess]
+      Policies:
+        - PolicyName: liveops
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - { Effect: Allow, Action: "s3:ListBucket", Resource: !Sub "arn:aws:s3:::${AssetsBucketName}" }
+              - { Effect: Allow, Action: "s3:GetObject", Resource: !Sub "arn:aws:s3:::${AssetsBucketName}/*" }
+              - Effect: Allow
+                Action:
+                  - cloudwatch:DescribeAlarms
+                  - cloudwatch:GetDashboard
+                  - cloudwatch:GetMetricData
+                  - cloudwatch:GetMetricStatistics
+                  - cloudwatch:ListDashboards
+                  - cloudwatch:ListMetrics
+                Resource: "*"
+  DbaGroup:
+    Type: AWS::IAM::Group
+    Properties:
+      GroupName: group-dba
+      ManagedPolicyArns: [arn:aws:iam::aws:policy/SignInLocalDevelopmentAccess]
+      Policies:
+        - PolicyName: dba
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - { Effect: Allow, Action: "ec2:DescribeInstances", Resource: "*" }
+              - Effect: Allow
+                Action: ssm:StartSession
+                Resource: !Sub arn:aws:ec2:${AWS::Region}:${AWS::AccountId}:instance/*
+                Condition: { StringEquals: { "ssm:resourceTag/Name": jump-server } }
+              - Effect: Allow
+                Action: ssm:StartSession
+                Resource: !Sub arn:aws:ssm:${AWS::Region}:${AWS::AccountId}:document/SSM-SessionManagerRunShell
+              - Effect: Allow
+                Action: ["ssm:TerminateSession", "ssm:ResumeSession"]
+                Resource: arn:aws:ssm:*:*:session/${aws:username}-*
+  GameApiDevUser:
+    Type: AWS::IAM::User
+    Properties: { UserName: p1-gameapi-dev, Groups: [!Ref GameApiDevGroup] }
+  LiveOpsUser:
+    Type: AWS::IAM::User
+    Properties: { UserName: p2-liveops, Groups: [!Ref LiveOpsGroup] }
+  DbaUser:
+    Type: AWS::IAM::User
+    Properties: { UserName: p3-dba, Groups: [!Ref DbaGroup] }
+
+  # ---------------------------------------------------------------- Monitoring and cost
+  LogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties: { LogGroupName: /gamebackend/game-api, RetentionInDays: 7 }
+  CheatFilter:
+    Type: AWS::Logs::MetricFilter
+    Properties:
+      LogGroupName: !Ref LogGroup
+      FilterPattern: '"cheat_suspected player"'
+      MetricTransformations: [{ MetricNamespace: GameBackend, MetricName: CheatSuspected, MetricValue: "1", DefaultValue: 0 }]
+  CheatAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: gamebackend-cheat-suspected
+      AlarmDescription: Someone sent an impossible score
+      Namespace: GameBackend
+      MetricName: CheatSuspected
+      Statistic: Sum
+      Period: 60
+      EvaluationPeriods: 1
+      Threshold: 1
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref Alerts]
+  ApiDownAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: gamebackend-game-api-down
+      Namespace: AWS/EC2
+      MetricName: StatusCheckFailed
+      Dimensions: [{ Name: InstanceId, Value: !Ref GameApi }]
+      Statistic: Maximum
+      Period: 60
+      EvaluationPeriods: 2
+      Threshold: 1
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      AlarmActions: [!Ref Alerts]
+  Dashboard:
+    Type: AWS::CloudWatch::Dashboard
+    Properties:
+      DashboardName: gamebackend
+      DashboardBody: !Sub |
+        {"widgets": [
+          {"type": "metric", "x": 0, "y": 0, "width": 12, "height": 6, "properties": {"title": "CPU %", "region": "${AWS::Region}", "period": 60, "stat": "Average",
+            "metrics": [["AWS/EC2", "CPUUtilization", "InstanceId", "${GameApi}", {"label": "game-api"}], ["...", "${GameDb}", {"label": "game-db"}], ["...", "${JumpServer}", {"label": "jump-server"}]]}},
+          {"type": "metric", "x": 12, "y": 0, "width": 12, "height": 6, "properties": {"title": "Cheat attempts blocked", "region": "${AWS::Region}", "period": 60, "stat": "Sum",
+            "metrics": [["GameBackend", "CheatSuspected"]]}},
+          {"type": "metric", "x": 0, "y": 6, "width": 12, "height": 6, "properties": {"title": "Network bytes, game-api", "region": "${AWS::Region}", "period": 60, "stat": "Sum",
+            "metrics": [["AWS/EC2", "NetworkIn", "InstanceId", "${GameApi}"], [".", "NetworkOut", ".", "."]]}},
+          {"type": "metric", "x": 12, "y": 6, "width": 12, "height": 6, "properties": {"title": "Upload alerts sent (Lambda)", "region": "${AWS::Region}", "period": 60, "stat": "Sum",
+            "metrics": [["AWS/Lambda", "Invocations", "FunctionName", "${UploadAlert}"], [".", "Errors", ".", "."]]}},
+          {"type": "log", "x": 0, "y": 12, "width": 24, "height": 6, "properties": {"title": "Latest API log lines", "region": "${AWS::Region}",
+            "query": "SOURCE '${LogGroup}' | fields @timestamp, @message | filter @message not like /health/ | sort @timestamp desc | limit 20", "view": "table"}}
+        ]}
+  Budget:
+    Type: AWS::Budgets::Budget
+    DependsOn: AlertsPolicy
+    Properties:
+      Budget:
+        BudgetName: gamebackend-5-usd
+        BudgetType: COST
+        TimeUnit: MONTHLY
+        BudgetLimit: { Amount: 5, Unit: USD }
+        CostTypes: { IncludeCredit: false } # credits would hide the real usage
+      NotificationsWithSubscribers:
+        - Notification: { NotificationType: ACTUAL, ComparisonOperator: GREATER_THAN, Threshold: 80 }
+          Subscribers: [{ SubscriptionType: SNS, Address: !Ref Alerts }]
+
+Outputs:
+  JumpServerIp: { Value: !GetAtt JumpServer.PublicIp }
+  GameApiPrivateIp: { Value: !GetAtt GameApi.PrivateIp }
+  DeployRoleArn: { Value: !GetAtt DeployRole.Arn }
+  AlertsTopicArn: { Value: !Ref Alerts }

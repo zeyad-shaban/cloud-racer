@@ -44,3 +44,65 @@ Mock game: **Tap Race** — two browser tabs join one match, mash a button for 1
 
 ## Ground rules
 Single region build. No EKS, ElastiCache, NAT Gateway, ALB, AWS WAF, RDS, DynamoDB, WebSockets, or committed secrets.
+
+## Run locally
+Needs Docker with Compose.
+```bash
+docker compose up --build        # http://localhost:8080, open two tabs to race
+PORT=9000 docker compose up      # use another port
+docker compose down              # stop (add -v to also delete the data)
+```
+
+Backend tests need a MongoDB on `MONGO_URI` (default `mongodb://localhost:27017`):
+```bash
+docker run -d --rm --name test-mongo -p 127.0.0.1:27017:27017 mongo:7
+python3 -m venv .venv && . .venv/bin/activate
+pip install -r app/server/requirements.txt pytest
+pytest app/server
+docker stop test-mongo
+```
+
+## Deploy to AWS
+Two images, plus the stock `mongo:7` image for the database:
+
+| Image | Port | Environment |
+|---|---|---|
+| `cloud-racer-backend` (Flask + gunicorn) | 5000 | `MONGO_URI` (default `mongodb://localhost:27017`), `MONGO_DB` (default `cloudracer`) |
+| `cloud-racer-frontend` (nginx: page + API proxy) | 80 | `BACKEND_URL` (default `http://backend:5000`, no trailing slash) |
+
+**1. Build and push to ECR** (from a machine with Docker and AWS CLI access):
+```bash
+export AWS_REGION=us-east-1
+export REGISTRY=$(aws sts get-caller-identity --query Account --output text).dkr.ecr.$AWS_REGION.amazonaws.com
+aws ecr get-login-password | docker login --username AWS --password-stdin $REGISTRY
+
+for part in backend:server frontend:client; do
+  image=cloud-racer-${part%%:*}
+  aws ecr create-repository --repository-name $image --tags Key=Project,Value=gamebackend   # first time only
+  docker build --platform linux/amd64 -t $REGISTRY/$image:latest app/${part##*:}
+  docker push $REGISTRY/$image:latest
+done
+```
+
+**2. Start MongoDB on `game-db`.** The private subnet has no internet access, so install Docker and pull `mongo:7` before moving the instance there:
+```bash
+docker run -d --name mongo --restart always -p 27017:27017 -v mongo-data:/data/db mongo:7
+```
+This MongoDB has no password. `sg-db` must allow 27017 from `sg-gamesrv` only.
+
+**3. Start both containers on `game-api`.** Its instance role needs `AmazonEC2ContainerRegistryReadOnly`. Set `AWS_REGION` and `REGISTRY` and log in to ECR as in step 1, then:
+```bash
+docker network create race
+docker run -d --name backend --restart always --network race \
+  -e MONGO_URI=mongodb://<game-db-private-ip>:27017 $REGISTRY/cloud-racer-backend:latest
+docker run -d --name frontend --restart always --network race \
+  -p 127.0.0.1:80:80 $REGISTRY/cloud-racer-frontend:latest
+curl http://localhost/health       # {"status":"ok"}
+curl http://localhost/leaderboard  # also proves the database connection
+```
+
+**4. Expose it.** Point the Cloudflare Tunnel at `http://localhost:80`. No inbound 80/443 rule is needed.
+
+**Update:** push new images, `docker pull` them on `game-api`, `docker rm -f backend frontend`, then repeat the two `docker run` commands.
+
+**Clean up:** terminate the instances and delete both ECR repositories (`aws ecr delete-repository --force --repository-name <name>`).

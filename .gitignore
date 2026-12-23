@@ -1,0 +1,37 @@
+# --- Secrets / credentials (NEVER commit) ---
+.env
+.env.*
+*.pem
+*.key
+.aws/
+credentials
+*credentials*.json
+
+# --- Python ---
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# --- Node (if any tooling is added) ---
+node_modules/
+
+# --- Editors / OS ---
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# --- Project local / not for the public repo ---
+*.log
+tmp/
+scratch/
+Cloud Computing Project.pdf
+*.pptx#
+*.docx#
+~$*

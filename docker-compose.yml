@@ -1,0 +1,18 @@
+# Local run: docker compose up --build  ->  http://localhost:8080
+services:
+  frontend:
+    build: app/client
+    ports: ["${PORT:-8080}:80"]
+    environment:
+      BACKEND_URL: http://backend:5000
+    depends_on: [backend]
+  backend:
+    build: app/server
+    environment:
+      MONGO_URI: mongodb://mongo:27017
+    depends_on: [mongo]
+  mongo:
+    image: mongo:7
+    volumes: ["mongo-data:/data/db"]
+volumes:
+  mongo-data:

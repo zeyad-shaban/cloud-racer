@@ -1,0 +1,19 @@
+server {
+    listen 80;
+    root /usr/share/nginx/html;
+    resolver ${NGINX_LOCAL_RESOLVERS} valid=10s;
+
+    location / {
+        add_header Cache-Control "no-cache";
+        try_files $uri $uri/ =404;
+    }
+
+    location ~ ^/(health|score|leaderboard|players|match)(/|$) {
+        # A variable makes nginx re-resolve the backend, so it can restart with a new IP.
+        set $backend ${BACKEND_URL};
+        proxy_pass $backend;
+        proxy_connect_timeout 3s;
+        proxy_set_header Host $host;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+    }
+}

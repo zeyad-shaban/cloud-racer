@@ -87,11 +87,25 @@ async function poll(id, until) {
   }
 }
 
+// Share our tap count and move the opponent's car while the round is running.
+async function shareProgress({ id, slot, token }, startsAt, endsAt) {
+  const rival = slot === "p1" ? "p2" : "p1";
+  await sleep(startsAt - performance.now() + 100);
+  while (performance.now() < endsAt) {
+    try {
+      const { progress } = await api(`/match/${id}/progress`, { token, taps });
+      if (performance.now() < endsAt) drive(rival, progress[rival] || 0);
+    } catch { /* cosmetic only: the final score is submitted separately */ }
+    await sleep(250);
+  }
+}
+
 // Count down against local time; the server only sends "starts/ends in N ms".
-async function runRound(match, slot) {
+async function runRound(match, me) {
   const received = performance.now();
   const startsAt = received + match.starts_in_ms;
   const endsAt = received + match.ends_in_ms;
+  shareProgress(me, startsAt, endsAt);
   setStatus("Opponent found. Tap the button or press Space as fast as you can.");
   $("join").hidden = true;
   $("tap").hidden = false;
@@ -105,7 +119,7 @@ async function runRound(match, slot) {
       $("tap").focus();
     }
     $("clock").textContent = `${((endsAt - now) / 1000).toFixed(1)}s left`;
-    drive(slot, taps);
+    drive(me.slot, taps);
   }
   $("tap").disabled = true;
   $("clock").textContent = "Time!";
@@ -133,7 +147,7 @@ async function race() {
     showPlayers(match);
   }
 
-  await runRound(match, slot);
+  await runRound(match, { id, slot, token });
   setStatus("Waiting for the other driver's score…");
   let problem = "";
   try {

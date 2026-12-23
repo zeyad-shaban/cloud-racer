@@ -21,7 +21,7 @@ main { display: grid; grid-template-columns: minmax(0, 1fr) 280px; gap: 32px; }
 .lane b { position: absolute; right: 12px; top: 8px; font-variant-numeric: tabular-nums; }
 .car {
   position: absolute; left: calc(12px + var(--go, 0) * (100% - 96px)); bottom: 12px;
-  width: 72px; height: 36px; background: url(car.svg) center / contain no-repeat; transition: left .15s ease-out;
+  width: 72px; height: 36px; background: url(car.svg) center / contain no-repeat; transition: left .3s linear;
 }
 .car.p2 { filter: hue-rotate(210deg); }
 .settled .car { transition-duration: 1s; }

@@ -142,6 +142,7 @@ def public(match):
         "status": match["status"],
         "players": match["players"],
         "submitted": sorted(match["taps"]),
+        "progress": match.get("progress", {}),  # live positions, display only
         "round_ms": int(ROUND_SECONDS * 1000),
     }
     if "starts_at" in match:
@@ -231,9 +232,8 @@ def get_match(match_id):
     return jsonify(public(settle(match)))
 
 
-@app.post("/match/<match_id>/submit")
-def submit(match_id):
-    data = body()
+def match_and_slot(match_id, data):
+    """Find the match and which player the token belongs to."""
     match = db.matches.find_one({"_id": match_id})
     if not match:
         raise ApiError(404, "match_not_found")
@@ -241,6 +241,29 @@ def submit(match_id):
     slot = next((s for s, t in match["tokens"].items() if t == token), None)
     if slot is None:
         raise ApiError(401, "invalid_token")
+    return match, slot
+
+
+@app.post("/match/<match_id>/progress")
+def progress(match_id):
+    """Share a live tap count and get the opponent's. Never affects the result."""
+    data = body()
+    match, slot = match_and_slot(match_id, data)
+    taps = checked_int(data.get("taps"), MAX_TAPS, match["players"][slot], "taps")
+    updated = db.matches.find_one_and_update(
+        {"_id": match_id, "status": "active", "starts_at": {"$lte": time.time()}},
+        {"$max": {f"progress.{slot}": taps}},  # $max: late requests can't move a car back
+        return_document=ReturnDocument.AFTER,
+    )
+    if not updated:
+        raise ApiError(409, "round_not_running")
+    return jsonify(public(updated))
+
+
+@app.post("/match/<match_id>/submit")
+def submit(match_id):
+    data = body()
+    match, slot = match_and_slot(match_id, data)
     player = match["players"][slot]
     taps = checked_int(data.get("taps"), MAX_TAPS, player, "taps")
     if match["status"] == "waiting" or time.time() < match.get("ends_at", 0):

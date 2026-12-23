@@ -91,6 +91,22 @@ def test_full_match(client):
         "rank": 1, "player": "bob", "score": 1200}
 
 
+def test_live_progress(client):
+    a, b = start(client)
+    send = lambda m, taps, token=None: client.post(
+        f"/match/{m['id']}/progress", json={"token": token or m["token"], "taps": taps})
+    assert send(a, 5).get_json()["progress"] == {"p1": 5}
+    assert send(b, 7).get_json()["progress"] == {"p1": 5, "p2": 7}
+    assert send(a, 3).get_json()["progress"] == {"p1": 5, "p2": 7}  # late request
+    assert send(a, 5, token="x").status_code == 401
+    assert send(a, 9999).status_code == 403
+    time.sleep(1.05)
+    submit(client, a, 9)
+    done = submit(client, b, 8).get_json()
+    assert (done["winner"], done["scores"]) == ("p1", {"p1": 9, "p2": 8})
+    assert send(a, 10).status_code == 409
+
+
 def test_no_show_forfeits(client):
     a, b = start(client)
     time.sleep(1.05)

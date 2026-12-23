@@ -39,6 +39,7 @@ Mock game: **Tap Race** — two browser tabs join one match, mash a button for 1
 | GET | `/leaderboard` | Top 10 from MongoDB `leaderboard` |
 | GET | `/players/<id>` | Coins + unlocked skins from MongoDB `players` |
 | POST | `/match` | Create/join a Tap Race match (two tabs share one match) |
+| POST | `/match/<id>/progress` | Share live tap count during the race (moves the opponent's car) |
 | POST | `/match/<id>/submit` | Submit tap count for that match |
 | GET | `/match/<id>` | Poll match state + winner |
 

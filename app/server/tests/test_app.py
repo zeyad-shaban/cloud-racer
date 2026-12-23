@@ -1,4 +1,5 @@
-"""Runs against a real MongoDB (MONGO_URI), in a throwaway database."""
+"""Runs against a real MongoDB and S3 store, in a throwaway database."""
+import io
 import os
 import sys
 import time
@@ -10,6 +11,7 @@ os.environ.update(MONGO_DB="cloudracer_test", COUNTDOWN_SECONDS="0",
 sys.path.insert(0, str(Path(__file__).parents[1]))
 
 import pytest
+from PIL import Image
 from pymongo import MongoClient
 
 import app as api
@@ -23,10 +25,29 @@ def client():
     api.db.client.drop_database("cloudracer_test")
 
 
+def auth(client, name="ann"):
+    """Register a player and return their login header."""
+    r = client.post("/auth/register", json={"username": name, "password": "password1"})
+    assert r.status_code == 201
+    return {"Authorization": f"Bearer {r.get_json()['token']}"}
+
+
+def give_coins(name, coins):
+    api.db.players.update_one({"_id": name}, {"$inc": {"coins": coins}}, upsert=True)
+
+
 def start(client):
-    a = client.post("/match", json={"player": "ann"}).get_json()
-    b = client.post("/match", json={"player": "bob"}).get_json()
-    return a, b
+    return [client.post("/match", headers=auth(client, n)).get_json() for n in ("ann", "bob")]
+
+
+def picture(size=(600, 400), fmt="JPEG", **kw):
+    out = io.BytesIO()
+    Image.new("RGB", size, "red").save(out, fmt, **kw)
+    return out.getvalue()
+
+
+def upload(client, headers, data):
+    return client.put("/me/avatar", headers=headers, data={"file": (io.BytesIO(data), "a.jpg")})
 
 
 def submit(client, m, taps):
@@ -42,34 +63,36 @@ def test_health(client):
     (0, 201), (100_000, 201), (100_001, 403), (-1, 403), ("5", 400), (1.5, 400), (True, 400), (None, 400),
 ])
 def test_score_validation(client, score, status):
-    assert client.post("/score", json={"player": "ann", "score": score}).status_code == status
+    assert client.post("/score", headers=auth(client), json={"score": score}).status_code == status
 
 
 @pytest.mark.parametrize("name", ["", "a b", "<b>", "x" * 21, {"$gt": ""}, None, "ann\n"])
 def test_bad_player_names(client, name):
-    assert client.post("/score", json={"player": name, "score": 1}).status_code == 400
+    r = client.post("/auth/register", json={"username": name, "password": "password1"})
+    assert r.status_code == 400
 
 
 def test_cheat_is_logged_and_not_recorded(client, caplog):
-    client.post("/score", json={"player": "eve", "score": 999_999})
+    client.post("/score", headers=auth(client, "eve"), json={"score": 999_999})
     assert "cheat_suspected player=eve" in caplog.text
     assert client.get("/leaderboard").get_json() == {"leaderboard": []}
 
 
 def test_leaderboard_top_10_best_score_only(client):
     for i in range(12):
-        client.post("/score", json={"player": f"p{i}", "score": i * 10})
-    client.post("/score", json={"player": "p11", "score": 1})
+        login = auth(client, f"p{i}")
+        client.post("/score", headers=login, json={"score": i * 10})
+    client.post("/score", headers=login, json={"score": 1})
     rows = client.get("/leaderboard").get_json()["leaderboard"]
     assert [r["player"] for r in rows] == [f"p{i}" for i in range(11, 1, -1)]
-    assert rows[0] == {"rank": 1, "player": "p11", "score": 110}
+    assert rows[0] == {"rank": 1, "player": "p11", "score": 110, "avatar": None}
 
 
 def test_player_inventory(client):
     assert client.get("/players/ann").status_code == 404
-    client.post("/score", json={"player": "ann", "score": 30_000})
+    give_coins("ann", 30)
     assert client.get("/players/ann").get_json() == {
-        "id": "ann", "coins": 300, "skins": ["rookie-red", "neon-green", "midnight-blue"]}
+        "id": "ann", "coins": 30, "skins": ["rookie-red"], "skin": "rookie-red"}
 
 
 def test_full_match(client):
@@ -88,7 +111,7 @@ def test_full_match(client):
     client.get(f"/match/{a['id']}")
     assert client.get("/players/bob").get_json()["coins"] == 12 + 50  # prize paid once
     assert client.get("/leaderboard").get_json()["leaderboard"][0] == {
-        "rank": 1, "player": "bob", "score": 1200}
+        "rank": 1, "player": "bob", "score": 1200, "avatar": None}
 
 
 def test_live_progress(client):
@@ -117,16 +140,16 @@ def test_no_show_forfeits(client):
 
 
 def test_abandoned_lobby_is_not_joined(client):
-    a = client.post("/match", json={"player": "ann"}).get_json()
+    a = client.post("/match", headers=auth(client)).get_json()
     api.db.matches.update_one({"_id": a["id"]}, {"$set": {"last_seen": 0}})
-    b = client.post("/match", json={"player": "bob"}).get_json()
+    b = client.post("/match", headers=auth(client, "bob")).get_json()
     assert b["slot"] == "p1" and b["id"] != a["id"]
     assert client.get(f"/match/{a['id']}").get_json()["status"] == "expired"
 
 
 def test_simultaneous_joins_are_paired(client):
-    client.get("/leaderboard")
-    join = lambda i: api.app.test_client().post("/match", json={"player": f"p{i}"}).get_json()
+    logins = [auth(client, "p0"), auth(client, "p1")]
+    join = lambda i: api.app.test_client().post("/match", headers=logins[i]).get_json()
     with ThreadPoolExecutor(2) as pool:
         for _ in range(10):
             a, b = pool.map(join, range(2))
@@ -138,3 +161,113 @@ def test_database_down_is_503_but_alive(client, monkeypatch):
     monkeypatch.setattr(api, "db", down.x)
     assert client.get("/leaderboard").status_code == 503
     assert client.get("/health").status_code == 200
+
+
+def test_login_and_logout(client):
+    auth(client, "Ann")
+    login = lambda name, pw: client.post("/auth/login", json={"username": name, "password": pw})
+    assert client.post("/auth/register", json={"username": "ANN", "password": "password2"}).status_code == 409
+    assert client.post("/auth/register", json={"username": "bob", "password": "short"}).status_code == 400
+    assert login("Ann", "wrong-password").status_code == login("nobody", "password1").status_code == 401
+    r = login("ann", "password1").get_json()
+    assert r["user"] == {
+        "id": "Ann", "coins": 0, "skins": ["rookie-red"], "skin": "rookie-red", "avatar": None}
+    headers = {"Authorization": f"Bearer {r['token']}"}
+    assert client.get("/me", headers=headers).get_json() == r["user"]
+    assert client.post("/auth/logout", headers=headers).status_code == 204
+    assert client.get("/me", headers=headers).status_code == 401
+    stored = str(list(api.db.users.find()) + list(api.db.sessions.find()))
+    assert "password1" not in stored and r["token"] not in stored
+
+
+def test_expired_session(client):
+    headers = auth(client)
+    api.db.sessions.update_many({}, {"$set": {"expires_at": api.datetime(2020, 1, 1)}})
+    assert client.get("/me", headers=headers).status_code == 401
+
+
+@pytest.mark.parametrize("method,path", [
+    ("post", "/score"), ("post", "/match"), ("get", "/me"), ("put", "/me/avatar"),
+    ("post", "/me/skins"), ("put", "/me/skin")])
+def test_login_required(client, method, path):
+    assert getattr(client, method)(path).status_code == 401
+
+
+def test_avatar_upload(client):
+    headers = auth(client)
+    assert client.get("/players/ann/avatar").status_code == 404
+    exif = Image.Exif()
+    exif[0x010E] = "secret location"
+    first = upload(client, headers, picture(exif=exif)).get_json()["avatar"]
+    r = client.get(first)
+    assert (r.status_code, r.content_type) == (200, "image/webp") and "immutable" in r.headers["Cache-Control"]
+    assert Image.open(io.BytesIO(r.data)).size == (256, 256) and b"secret location" not in r.data
+    second = upload(client, headers, picture(fmt="PNG")).get_json()["avatar"]
+    assert second != first
+    match = client.post("/match", headers=headers).get_json()
+    assert match["avatars"] == {"p1": second}
+    client.post("/score", headers=headers, json={"score": 5})
+    assert client.get("/leaderboard").get_json()["leaderboard"][0]["avatar"] == second
+
+
+@pytest.mark.parametrize("data,status", [
+    (b"<svg onload=alert(1)>", 400), (b"", 400), (picture()[:300], 400), (picture(fmt="GIF"), 400),
+    (picture((6000, 5000), "PNG"), 413), (b"x" * (11 * 1024 * 1024), 413),
+])
+def test_bad_uploads(client, data, status):
+    headers = auth(client)
+    assert upload(client, headers, data).status_code == status
+    assert client.get("/me", headers=headers).get_json()["avatar"] is None
+
+
+def test_storage_down_is_503(client, monkeypatch):
+    monkeypatch.setattr(api, "s3", api.boto3.client(
+        "s3", region_name="us-east-1", endpoint_url="http://127.0.0.1:1",
+        aws_access_key_id="x", aws_secret_access_key="x"))
+    headers = auth(client)
+    assert upload(client, headers, picture()).status_code == 503
+    assert client.get("/me", headers=headers).get_json()["avatar"] is None
+
+
+def test_score_endpoint_gives_no_coins(client):
+    headers = auth(client)
+    client.post("/score", headers=headers, json={"score": 100_000})
+    assert client.get("/me", headers=headers).get_json()["coins"] == 0
+
+
+def test_cannot_race_yourself(client):
+    headers = auth(client)
+    old, new = [client.post("/match", headers=headers).get_json() for _ in range(2)]
+    assert (new["slot"], new["status"]) == ("p1", "waiting")
+    assert client.get(f"/match/{old['id']}").get_json()["status"] == "expired"
+    assert client.post("/match", headers=auth(client, "bob")).get_json()["id"] == new["id"]
+
+
+def test_buy_and_use_skins(client):
+    headers = auth(client)
+    buy = lambda skin: client.post("/me/skins", headers=headers, json={"skin": skin})
+    use = lambda skin: client.put("/me/skin", headers=headers, json={"skin": skin})
+    assert buy("neon-green").get_json() == {"error": "not_enough_coins"}  # no player record yet
+    give_coins("ann", 99)
+    assert buy("neon-green").status_code == 409
+    assert use("neon-green").status_code == 403
+    give_coins("ann", 151)
+    r = buy("neon-green")
+    assert r.status_code == 201 and r.get_json() == {
+        "id": "ann", "coins": 150, "skins": ["rookie-red", "neon-green"], "skin": "neon-green", "avatar": None}
+    assert buy("neon-green").get_json() == buy("rookie-red").get_json() == {"error": "already_owned"}
+    assert buy("nope").status_code == use(["x"]).status_code == 400
+    assert client.post("/match", headers=headers).get_json()["skins"] == {"p1": "neon-green"}
+    assert use("rookie-red").get_json()["skin"] == "rookie-red"
+    assert client.get("/me", headers=headers).get_json()["coins"] == 150
+
+
+def test_simultaneous_purchases_pay_once(client):
+    headers = auth(client)
+    give_coins("ann", 350)  # enough for either skin, not for both
+    buy = lambda skin: api.app.test_client().post("/me/skins", headers=headers, json={"skin": skin}).status_code
+    with ThreadPoolExecutor(6) as pool:
+        results = list(pool.map(buy, ["neon-green", "midnight-blue"] * 3))
+    assert results.count(201) == 1
+    me = client.get("/me", headers=headers).get_json()
+    assert me["coins"] == 350 - api.SKINS[me["skin"]] and len(me["skins"]) == 2

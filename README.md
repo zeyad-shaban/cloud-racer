@@ -35,10 +35,18 @@ Mock game: **Tap Race** — two browser tabs join one match, mash a button for 1
 |---|---|---|
 | GET | `/` | Tap Race page + leaderboard (client) |
 | GET | `/health` | `200 {"status":"ok"}` (smoke test + Cloudflare monitor) |
-| POST | `/score` | Submit score (0..100000); impossible values → `403` + `cheat_suspected` log |
+| POST | `/score` | Submit score (0..100000, login); impossible values → `403` + `cheat_suspected` log |
 | GET | `/leaderboard` | Top 10 from MongoDB `leaderboard` |
-| GET | `/players/<id>` | Coins + unlocked skins from MongoDB `players` |
-| POST | `/match` | Create/join a Tap Race match (two tabs share one match) |
+| POST | `/auth/register`, `/auth/login` | `{username, password}` → login token, sent as `Authorization: Bearer <token>` |
+| POST | `/auth/logout` | End the session |
+| GET | `/me` | Own profile (login) |
+| PUT | `/me/avatar` | Upload a profile picture as form field `file` (login) |
+| GET | `/skins` | Car skins and prices |
+| POST | `/me/skins` | Buy a skin with coins: `{skin}` (login) |
+| PUT | `/me/skin` | Use a skin you own: `{skin}` (login) |
+| GET | `/players/<id>/avatar` | Profile picture, read from the private S3 bucket |
+| GET | `/players/<id>` | Coins + owned skins from MongoDB `players` |
+| POST | `/match` | Create/join a Tap Race match (login; two tabs share one match) |
 | POST | `/match/<id>/progress` | Share live tap count during the race (moves the opponent's car) |
 | POST | `/match/<id>/submit` | Submit tap count for that match |
 | GET | `/match/<id>` | Poll match state + winner |
@@ -47,20 +55,23 @@ Mock game: **Tap Race** — two browser tabs join one match, mash a button for 1
 Single region build. No EKS, ElastiCache, NAT Gateway, ALB, AWS WAF, RDS, DynamoDB, WebSockets, or committed secrets.
 
 ## Run locally
-Needs Docker with Compose.
+Needs Docker with Compose. All settings live in `.env` (never committed); this creates it with fresh keys:
 ```bash
-docker compose up --build        # http://localhost:8080, open two tabs to race
-PORT=9000 docker compose up      # use another port
+sed -e "s/^AWS_ACCESS_KEY_ID=$/&GK$(openssl rand -hex 16)/" \
+    -e "s/^AWS_SECRET_ACCESS_KEY=$/&$(openssl rand -hex 32)/" \
+    -e "s/^GARAGE_RPC_SECRET=$/&$(openssl rand -hex 32)/" .env.example > .env
+
+docker compose up --build        # http://localhost:8080
 docker compose down              # stop (add -v to also delete the data)
 ```
+Each tab has its own login, so open two tabs with two accounts to race yourself.
 
-Backend tests need a MongoDB on `MONGO_URI` (default `mongodb://localhost:27017`):
+Locally, profile pictures go to [Garage](https://garagehq.deuxfleurs.fr), an S3-compatible store that creates its bucket and key from `.env`. The backend uses the normal AWS SDK, so moving to AWS S3 only changes `.env`.
+
+Backend tests, with the stack running:
 ```bash
-docker run -d --rm --name test-mongo -p 127.0.0.1:27017:27017 mongo:7
-python3 -m venv .venv && . .venv/bin/activate
-pip install -r app/server/requirements.txt pytest
-pytest app/server
-docker stop test-mongo
+docker compose run --rm -u 0 -v "$PWD/app/server:/src" -w /src backend \
+  sh -c "pip install -q pytest && python -m pytest -q -p no:cacheprovider"
 ```
 
 ## Deploy to AWS
@@ -68,8 +79,8 @@ Two images, plus the stock `mongo:7` image for the database:
 
 | Image | Port | Environment |
 |---|---|---|
-| `cloud-racer-backend` (Flask + gunicorn) | 5000 | `MONGO_URI` (default `mongodb://localhost:27017`), `MONGO_DB` (default `cloudracer`) |
-| `cloud-racer-frontend` (nginx: page + API proxy) | 80 | `BACKEND_URL` (default `http://backend:5000`, no trailing slash) |
+| `cloud-racer-backend` (Flask + gunicorn) | 5000 | The backend and image storage sections of `.env.example` |
+| `cloud-racer-frontend` (nginx: page + API proxy) | 80 | `BACKEND_URL` (default `http://backend:5000`, no trailing slash), `MAX_UPLOAD_MB` (default 11) |
 
 **1. Build and push to ECR** (from a machine with Docker and AWS CLI access):
 ```bash
@@ -91,19 +102,33 @@ docker run -d --name mongo --restart always -p 27017:27017 -v mongo-data:/data/d
 ```
 This MongoDB has no password. `sg-db` must allow 27017 from `sg-gamesrv` only.
 
-**3. Start both containers on `game-api`.** Its instance role needs `AmazonEC2ContainerRegistryReadOnly`. Set `AWS_REGION` and `REGISTRY` and log in to ECR as in step 1, then:
+**3. Create the S3 bucket and give `game-api` access through IAM.** No AWS keys are stored anywhere:
+- Create a bucket in `us-east-1` and keep "Block all public access" on. The backend serves the pictures.
+- Put the bucket name in `infra/policies/game-api-avatars.json` and create an IAM policy from it. It only allows reading and writing `avatars/*`.
+- Create an EC2 role with that policy plus `AmazonEC2ContainerRegistryReadOnly`, and attach it to `game-api`.
+- Let containers use the role: `aws ec2 modify-instance-metadata-options --instance-id <id> --http-tokens required --http-put-response-hop-limit 2`
+
+On `game-api`, create `backend.env`:
+```
+MONGO_URI=mongodb://<game-db-private-ip>:27017
+S3_REGION=us-east-1
+S3_BUCKET=<your-bucket>
+```
+Leaving out `S3_ENDPOINT_URL` selects AWS S3, and leaving out the AWS keys selects the IAM role.
+
+**4. Start both containers on `game-api`.** Set `AWS_REGION` and `REGISTRY` and log in to ECR as in step 1, then:
 ```bash
 docker network create race
 docker run -d --name backend --restart always --network race \
-  -e MONGO_URI=mongodb://<game-db-private-ip>:27017 $REGISTRY/cloud-racer-backend:latest
+  --env-file backend.env $REGISTRY/cloud-racer-backend:latest
 docker run -d --name frontend --restart always --network race \
   -p 127.0.0.1:80:80 $REGISTRY/cloud-racer-frontend:latest
 curl http://localhost/health       # {"status":"ok"}
 curl http://localhost/leaderboard  # also proves the database connection
 ```
 
-**4. Expose it.** Point the Cloudflare Tunnel at `http://localhost:80`. No inbound 80/443 rule is needed.
+**5. Expose it.** Point the Cloudflare Tunnel at `http://localhost:80`. No inbound 80/443 rule is needed.
 
 **Update:** push new images, `docker pull` them on `game-api`, `docker rm -f backend frontend`, then repeat the two `docker run` commands.
 
-**Clean up:** terminate the instances and delete both ECR repositories (`aws ecr delete-repository --force --repository-name <name>`).
+**Clean up:** terminate the instances, empty and delete the S3 bucket, and delete both ECR repositories (`aws ecr delete-repository --force --repository-name <name>`).

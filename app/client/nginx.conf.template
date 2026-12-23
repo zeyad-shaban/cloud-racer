@@ -1,6 +1,7 @@
 server {
     listen 80;
     root /usr/share/nginx/html;
+    client_max_body_size ${MAX_UPLOAD_MB}m;
     resolver ${NGINX_LOCAL_RESOLVERS} valid=10s;
 
     location / {
@@ -8,7 +9,7 @@ server {
         try_files $uri $uri/ =404;
     }
 
-    location ~ ^/(health|score|leaderboard|players|match)(/|$) {
+    location ~ ^/(health|auth|me|score|leaderboard|players|match|skins)(/|$) {
         # A variable makes nginx re-resolve the backend, so it can restart with a new IP.
         set $backend ${BACKEND_URL};
         proxy_pass $backend;

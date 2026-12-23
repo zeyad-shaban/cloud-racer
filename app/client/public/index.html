@@ -2,34 +2,75 @@
 <html lang="en">
 <head>
   <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="theme-color" content="#f4f1ea">
   <title>Tap Race</title>
   <link rel="icon" href="car.svg">
   <link rel="stylesheet" href="style.css">
 </head>
 <body>
+  <svg hidden>
+    <symbol id="car" viewBox="0 0 64 32">
+      <g fill="#0c0d10"><rect x="10" y="1" width="12" height="6" rx="2"/><rect x="42" y="1" width="12" height="6" rx="2"/><rect x="10" y="25" width="12" height="6" rx="2"/><rect x="42" y="25" width="12" height="6" rx="2"/></g>
+      <path class="paint" d="M4 7q0-3 4-3h42q12 2 12 12T50 28H8q-4 0-4-3z"/>
+      <path fill="#16181d" d="M38 8q7 8 0 16l-8-3V11z"/>
+      <path class="stripe" d="M4 13h22v6H4z"/>
+    </symbol>
+  </svg>
   <header>
     <h1>Tap Race</h1>
-    <p id="garage">Ten seconds. Most taps wins.</p>
+    <p id="tagline">Ten seconds. Most taps wins.</p>
+    <div id="profile" hidden>
+      <span id="avatar"></span>
+      <div><strong id="me"></strong><p id="garage"></p></div>
+      <input id="photo" type="file" accept="image/jpeg,image/png,image/webp" hidden>
+      <button id="change-photo" type="button" class="quiet small">Change photo</button>
+      <button id="logout" type="button" class="quiet small">Log out</button>
+    </div>
   </header>
 
   <main>
-    <section class="race" aria-label="Race">
+    <section aria-label="Race">
       <div class="track">
-        <div class="lane"><span class="name" id="name-p1">Lane 1</span><i class="car" id="car-p1"></i><b id="score-p1"></b></div>
-        <div class="lane"><span class="name" id="name-p2">Lane 2</span><i class="car p2" id="car-p2"></i><b id="score-p2"></b></div>
+        <div class="lane" id="lane-p1">
+          <span id="avatar-p1"></span><span class="name" id="name-p1">Lane 1</span><span class="flag">Winner</span><b id="score-p1"></b>
+          <div class="run" id="run-p1"><svg class="car" id="car-p1" viewBox="0 0 64 32" aria-hidden="true"><use href="#car"/></svg></div>
+        </div>
+        <div class="lane" id="lane-p2">
+          <span id="avatar-p2"></span><span class="name" id="name-p2">Lane 2</span><span class="flag">Winner</span><b id="score-p2"></b>
+          <div class="run" id="run-p2"><svg class="car" id="car-p2" viewBox="0 0 64 32" aria-hidden="true"><use href="#car"/></svg></div>
+        </div>
+        <div class="lights" id="lights" aria-hidden="true"><i></i><i></i><i></i></div>
       </div>
 
-      <p id="status" role="status">Pick a name and find an opponent. Playing alone? Open a second tab.</p>
+      <p id="status" role="status">Log in or create an account to race.</p>
 
-      <form id="join">
-        <label for="player">Driver name</label>
-        <input id="player" required maxlength="20" pattern="[A-Za-z0-9_\-]+" autocomplete="off"
-               title="Letters, numbers, - and _ only">
-        <button id="find">Find a race</button>
-      </form>
+      <div class="controls">
+        <form id="login">
+          <div class="field">
+            <label for="username">Username</label>
+            <input id="username" required maxlength="20" pattern="[A-Za-z0-9_\-]+" autocomplete="username"
+                   autocapitalize="none" autocorrect="off" spellcheck="false" title="Letters, numbers, - and _ only">
+          </div>
+          <div class="field">
+            <label for="password">Password (8 characters or more)</label>
+            <input id="password" type="password" required minlength="8" maxlength="128" autocomplete="current-password">
+          </div>
+          <button value="login">Log in</button>
+          <button value="register" class="quiet">Create account</button>
+        </form>
 
-      <button id="tap" type="button" hidden disabled><span id="taps">0</span><small id="clock">Get ready</small></button>
+        <button id="find" type="button" hidden>Find a race</button>
+
+        <button id="tap" type="button" hidden disabled>
+          <i id="timebar"></i><span id="taps">0</span><small id="clock">Get ready</small>
+        </button>
+      </div>
+    </section>
+
+    <section id="shop" aria-labelledby="shop-title" hidden>
+      <h2 id="shop-title">Car skins</h2>
+      <ul id="skins"></ul>
     </section>
 
     <section class="board" aria-labelledby="board-title">

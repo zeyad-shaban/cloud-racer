@@ -17,7 +17,7 @@
 - [x] Step 5: test requests, CloudWatch metrics/logs, failure-recovery evidence, test leftovers removed
 - [ ] Step 5: full cleanup proof ($0 bill), after the demo
 - [x] Bonus: Lambda + S3 alert (optional, only if base done)
-- [x] Bonus: Post-quantum decryption (ML-KEM-768 match receipts)
+- [x] Bonus: Post-quantum decryption (ML-KEM-768 encrypted login)
 
 ## Evidence naming
 `evidence/p1|p2|p3/NN-what-it-shows.png` (mask account IDs)

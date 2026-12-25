@@ -2,7 +2,7 @@
 
 Case study #19: **Multiplayer Online Game State & Matchmaking Backend** — mock prototype for the ECE4307 Cloud Computing final project.
 
-Mock game: **Tap Race** — two browser tabs join one match, mash a button for 10 seconds, the server picks the winner; scores land on a shared global leaderboard; player inventory lives in MongoDB; taps that are too high or arrive faster than a person could tap are rejected with `403` (anti-cheat mock).
+Mock game: **Tap Race** — two browser tabs join one match, mash a button for 10 seconds, the server picks the winner; scores land on a shared global leaderboard; player inventory lives in MongoDB; taps that are too high or arrive faster than a person could tap are rejected with `403` (anti-cheat mock). Finished matches also get a receipt encrypted with AES-256-GCM; its key is wrapped with ML-KEM-768 (post-quantum).
 
 > Agents: read **`AGENTS.md`** and **`docs/design.md`** first. Assignment requirements: **`docs/ECE4307-Project-Guidelines.pdf`**.
 
@@ -13,7 +13,7 @@ Mock game: **Tap Race** — two browser tabs join one match, mash a button for 1
 - **Access:** EC2 `jump-server` (SSH only from team IP) → reach `game-api` and `game-db`
 - **CI/CD:** GitHub Actions — smoke test on push + PR, deploy via AWS OIDC role (no keys)
 - **Edge:** Cloudflare free plan — Tunnel, WAF, DDoS, Zero Trust + WARP agent
-- **Bonus:** S3 static assets + Lambda alert on upload
+- **Bonus:** S3 static assets + Lambda alert on upload; post-quantum match receipts (ML-KEM-768)
 
 ## Team tracks
 | Track | Owns |
@@ -49,6 +49,7 @@ Mock game: **Tap Race** — two browser tabs join one match, mash a button for 1
 | POST | `/match/<id>/progress` | Share live tap count during the race (moves the opponent's car) |
 | POST | `/match/<id>/submit` | Submit tap count for that match |
 | GET | `/match/<id>` | Poll match state + winner |
+| GET | `/match/<id>/receipt` | Decrypted receipt for a finished match (ML-KEM-768 + AES-256-GCM) |
 
 ## Ground rules
 Single region build. No EKS, ElastiCache, NAT Gateway, ALB, AWS WAF, RDS, DynamoDB, WebSockets, or committed secrets.

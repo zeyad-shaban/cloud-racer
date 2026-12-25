@@ -5,7 +5,7 @@ Requirements live in `docs/ECE4307-Project-Guidelines.pdf`. Case study text is p
 ## Story (slides: full target architecture; build: single-region prototype)
 - Target: game-server fleet (compute-optimized VMs, 60-tick match sessions) across multi-region clusters in us-east-1 + eu-west-1; K8s microservices for matchmaking/lobbies/friends/in-app purchases; Redis sorted sets for global leaderboards; NoSQL for inventories; Cloudflare DDoS shield + server-side anti-cheat.
 - Prototype: single-region (us-east-1) mock proving IAM least privilege, 3-tier data flow (client -> API -> MongoDB), jump-server access, GitHub Actions CI/CD, Cloudflare zero-trust protections, monitoring + cleanup.
-- Mock game: **Tap Race** — two browser tabs join one match via `POST /match`, both submit tap counts for a 10s round, `GET /match/<id>` polling returns both scores + winner. Shared global leaderboard, player inventory, anti-cheat `403` on impossible scores. No WebSockets, no real game engine.
+- Mock game: **Tap Race** — two browser tabs join one match via `POST /match`, both submit tap counts for a 10s round, `GET /match/<id>` polling returns both scores + winner. Shared global leaderboard, player inventory, anti-cheat `403` on impossible or too-fast taps. Bonus: finished matches get a receipt encrypted with AES-256-GCM under a key wrapped with ML-KEM-768; `GET /match/<id>/receipt` decrypts it. No WebSockets, no real game engine.
 
 ## Resources (build)
 | Resource | Name | Notes |

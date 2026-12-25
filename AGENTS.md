@@ -57,6 +57,7 @@ EKS, ElastiCache, NAT Gateway, ALB/NLB, RDS, DynamoDB, AWS WAF, multi-region bui
 | POST | `/match` | Create/join a Tap Race match (two tabs share one match) |
 | POST | `/match/<id>/submit` | Submit tap count for a match |
 | GET | `/match/<id>` | Poll both scores + winner |
+| GET | `/match/<id>/receipt` | Decrypted receipt for a finished match (ML-KEM-768 + AES-256-GCM) |
 
 ## Repo layout & ownership
 

@@ -29,6 +29,7 @@ Thumbs.db
 desktop.ini
 
 # --- Project local / not for the public repo ---
+FOR_US/
 *.log
 tmp/
 scratch/

@@ -6,7 +6,7 @@ Universal context file for every AI coding agent working in this repo (Claude Co
 
 Mock prototype for the **ECE4307 Cloud Computing** final project (case study **#19: Multiplayer Online Game State & Matchmaking Backend**), built as a single-day team sprint with AI assistance. Three tracks (P1 build, P2 CI/CD + edge, P3 cost + docs + deck) are defined in `docs/design.md`.
 
-**The game:** *Tap Race* — two browser tabs join one match, both mash a button for 10 seconds, the server decides the winner; scores land on a shared global leaderboard; player inventory lives in MongoDB; impossible scores are rejected with `403` (anti-cheat mock). No WebSockets, no real game engine.
+**The game:** *Tap Race* — two browser tabs join one match, both mash a button for 10 seconds, the server decides the winner; scores land on a shared global leaderboard; player inventory lives in MongoDB; taps that are too high or arrive faster than a person could tap are rejected with `403` (anti-cheat mock). No WebSockets, no real game engine.
 
 **Repository:** https://github.com/zeyad-shaban/cloud-racer (public)
 
@@ -52,7 +52,6 @@ EKS, ElastiCache, NAT Gateway, ALB/NLB, RDS, DynamoDB, AWS WAF, multi-region bui
 |---|---|---|
 | GET | `/` | Tap Race page + leaderboard (client) |
 | GET | `/health` | `200 {"status":"ok"}` (smoke test) |
-| POST | `/score` | Submit score 0..100000; impossible values → `403` + `cheat_suspected` log |
 | GET | `/leaderboard` | Top 10 from MongoDB `leaderboard` |
 | GET | `/players/<id>` | Coins + unlocked skins from MongoDB `players` |
 | POST | `/match` | Create/join a Tap Race match (two tabs share one match) |

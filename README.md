@@ -2,7 +2,7 @@
 
 Case study #19: **Multiplayer Online Game State & Matchmaking Backend** — mock prototype for the ECE4307 Cloud Computing final project.
 
-Mock game: **Tap Race** — two browser tabs join one match, mash a button for 10 seconds, the server picks the winner; scores land on a shared global leaderboard; player inventory lives in MongoDB; impossible scores are rejected with `403` (anti-cheat mock).
+Mock game: **Tap Race** — two browser tabs join one match, mash a button for 10 seconds, the server picks the winner; scores land on a shared global leaderboard; player inventory lives in MongoDB; taps that are too high or arrive faster than a person could tap are rejected with `403` (anti-cheat mock).
 
 > Agents: read **`AGENTS.md`** and **`docs/design.md`** first. Assignment requirements: **`docs/ECE4307-Project-Guidelines.pdf`**.
 
@@ -35,7 +35,6 @@ Mock game: **Tap Race** — two browser tabs join one match, mash a button for 1
 |---|---|---|
 | GET | `/` | Tap Race page + leaderboard (client) |
 | GET | `/health` | `200 {"status":"ok"}` (smoke test + Cloudflare monitor) |
-| POST | `/score` | Submit score (0..100000, login); impossible values → `403` + `cheat_suspected` log |
 | GET | `/leaderboard` | Top 10 from MongoDB `leaderboard` |
 | POST | `/auth/register`, `/auth/login` | `{username, password}` → login token, sent as `Authorization: Bearer <token>` |
 | POST | `/auth/logout` | End the session |

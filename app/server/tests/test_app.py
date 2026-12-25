@@ -1,4 +1,5 @@
 """Runs against a real MongoDB and S3 store, in a throwaway database."""
+import base64
 import io
 import os
 import sys
@@ -225,6 +226,28 @@ def test_storage_down_is_503(client, monkeypatch):
     headers = auth(client)
     assert upload(client, headers, picture()).status_code == 503
     assert client.get("/me", headers=headers).get_json()["avatar"] is None
+
+
+def test_match_receipt_is_encrypted_and_decrypted(client):
+    a, b = start(client)
+    assert client.get(f"/match/{a['id']}/receipt").status_code == 409
+    assert client.get("/match/nope/receipt").status_code == 404
+    time.sleep(1.05)
+    assert submit(client, a, 10).status_code == 200
+    assert submit(client, b, 12).get_json()["status"] == "finished"
+    blob = api.db.matches.find_one({"_id": a["id"]})["receipt"]
+    assert blob["alg"] == "ML-KEM-768 + AES-256-GCM"
+    stored = base64.b64decode(blob["data"])
+    assert b"winner" not in stored and b"bob" not in stored
+    r = client.get(f"/match/{a['id']}/receipt")
+    assert r.status_code == 200
+    body = r.get_json()
+    assert body["receipt"] == {
+        "match_id": a["id"], "players": {"p1": "ann", "p2": "bob"},
+        "scores": {"p1": 10, "p2": 12}, "winner": "p2"}
+    assert body["protection"]["algorithm"] == "ML-KEM-768 + AES-256-GCM"
+    assert body["protection"]["kem_ciphertext_bytes"] == 1088
+    assert len(base64.b64decode(api.db.matches.find_one({"_id": a["id"]})["receipt"]["ct"])) == 1088
 
 
 def test_burst_progress_is_rejected(client, caplog):

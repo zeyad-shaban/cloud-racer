@@ -22,6 +22,8 @@ const MESSAGES = {
   already_owned: "You already own that skin.",
   storage_unavailable: "Photo storage is down. Try again in a moment.",
   invalid_player: "Usernames can use letters, numbers, - and _ (20 at most).",
+  invalid_envelope: "The encrypted login could not be read. Reload the page and try again.",
+  pqc_required: "Log in using the form on the page.",
 };
 
 // sessionStorage is per tab, so two tabs can be logged in as two different players.
@@ -299,15 +301,36 @@ $("find").addEventListener("click", async () => {
   api("/me").then(showProfile, () => {});
 });
 
+const toBase64 = (bytes) => {
+  let s = "";
+  for (const b of bytes) s += String.fromCharCode(b);
+  return btoa(s);
+};
+const fromBase64 = (text) => Uint8Array.from(atob(text), (c) => c.charCodeAt(0));
+
+// Lock the credentials with the server's ML-KEM public key before they leave the page.
+async function lockedCredentials(username, password) {
+  if (!window.MLKEM768 || !crypto.subtle) throw new Error("This browser cannot encrypt the login form.");
+  const { public_key } = await api("/auth/pqc-key");
+  const { cipherText, sharedSecret } = window.MLKEM768.encapsulate(fromBase64(public_key));
+  const material = await crypto.subtle.importKey("raw", sharedSecret, "HKDF", false, ["deriveKey"]);
+  const key = await crypto.subtle.deriveKey(
+    { name: "HKDF", hash: "SHA-256", salt: new Uint8Array(0), info: new TextEncoder().encode("tap-race login v1") },
+    material, { name: "AES-GCM", length: 256 }, false, ["encrypt"]);
+  const iv = crypto.getRandomValues(new Uint8Array(12));
+  const payload = new TextEncoder().encode(JSON.stringify({ username, password }));
+  const data = new Uint8Array(await crypto.subtle.encrypt({ name: "AES-GCM", iv }, key, payload));
+  return { pqc: { alg: "ML-KEM-768 + AES-256-GCM", ct: toBase64(cipherText), iv: toBase64(iv), data: toBase64(data) } };
+}
+
 $("login").addEventListener("submit", async (event) => {
   event.preventDefault();
   const buttons = $("login").querySelectorAll("button");
   const action = event.submitter?.value || "login";
   buttons.forEach((button) => { button.disabled = true; });
   try {
-    const { token, user } = await api(`/auth/${action}`, {
-      username: $("username").value, password: $("password").value,
-    });
+    const { token, user } = await api(`/auth/${action}`,
+      await lockedCredentials($("username").value, $("password").value));
     session = token;
     sessionStorage.setItem("session", token);
     $("password").value = "";

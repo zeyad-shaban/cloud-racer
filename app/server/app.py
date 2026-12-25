@@ -1,6 +1,8 @@
 """Tap Race API. State lives in MongoDB and S3, so any number of workers can run."""
+import base64
 import hashlib
 import io
+import json
 import logging
 import os
 import re
@@ -11,7 +13,11 @@ from datetime import datetime, timedelta, timezone
 import boto3
 from botocore.config import Config
 from botocore.exceptions import BotoCoreError, ClientError
+from cryptography.hazmat.primitives import hashes
+from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+from cryptography.hazmat.primitives.kdf.hkdf import HKDF
 from flask import Flask, jsonify, request
+from kyber_py.ml_kem import ML_KEM_768
 from PIL import Image, ImageOps
 from pymongo import DESCENDING, MongoClient, ReturnDocument
 from pymongo.errors import DuplicateKeyError, PyMongoError
@@ -40,6 +46,9 @@ SKINS = {DEFAULT_SKIN: 0, "neon-green": 100, "midnight-blue": 300, "solid-gold":
 AVATAR_SIZE = 256
 AVATAR_MAX_PIXELS = 25_000_000  # a tiny file can unpack into gigabytes of pixels
 PLAYER_RE = re.compile(r"[A-Za-z0-9_-]{1,20}")
+PQC_KEY_ID = "ml-kem-768"
+PQC_INFO = b"tap-race receipt v1"
+RECEIPT_ALG = "ML-KEM-768 + AES-256-GCM"
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 log = logging.getLogger("cloud-racer")
@@ -221,6 +230,54 @@ def record_score(player, score):
     }}], upsert=True)
 
 
+def pqc_keypair():
+    """One ML-KEM-768 keypair per deployment, shared by all workers through MongoDB."""
+    doc = db.keys.find_one({"_id": PQC_KEY_ID})
+    if not doc:
+        ek, dk = ML_KEM_768.keygen()
+        try:
+            db.keys.insert_one({"_id": PQC_KEY_ID, "ek": base64.b64encode(ek).decode(),
+                                "dk": base64.b64encode(dk).decode()})
+        except DuplicateKeyError:
+            pass  # another worker made the key first
+        doc = db.keys.find_one({"_id": PQC_KEY_ID})
+    return base64.b64decode(doc["ek"]), base64.b64decode(doc["dk"])
+
+
+def receipt_key(secret):
+    return HKDF(algorithm=hashes.SHA256(), length=32, salt=None, info=PQC_INFO).derive(secret)
+
+
+def seal_receipt(match):
+    """Encrypt the finished match receipt with a key wrapped by ML-KEM-768."""
+    ek, _ = pqc_keypair()
+    secret, kem_ct = ML_KEM_768.encaps(ek)
+    receipt = {
+        "match_id": match["_id"],
+        "players": match["players"],
+        "scores": {slot: match["taps"].get(slot, 0) for slot in ("p1", "p2")},
+        "winner": match["winner"],
+    }
+    nonce = os.urandom(12)
+    data = AESGCM(receipt_key(secret)).encrypt(
+        nonce, json.dumps(receipt, separators=(",", ":")).encode(), None)
+    db.matches.update_one({"_id": match["_id"], "receipt": {"$exists": False}}, {"$set": {"receipt": {
+        "alg": RECEIPT_ALG,
+        "ct": base64.b64encode(kem_ct).decode(),
+        "nonce": base64.b64encode(nonce).decode(),
+        "data": base64.b64encode(data).decode(),
+    }}})
+
+
+def open_receipt(match):
+    blob = match["receipt"]
+    _, dk = pqc_keypair()
+    secret = ML_KEM_768.decaps(dk, base64.b64decode(blob["ct"]))
+    plain = AESGCM(receipt_key(secret)).decrypt(
+        base64.b64decode(blob["nonce"]), base64.b64decode(blob["data"]), None)
+    return json.loads(plain)
+
+
 def settle(match):
     """Finish the match once both scores are in or the deadline has passed."""
     while match["status"] == "active":
@@ -238,6 +295,11 @@ def settle(match):
         )
         if done and winner != "draw":
             add_coins(done["players"][winner], WIN_COINS)
+        if done:
+            try:
+                seal_receipt(done)
+            except Exception as err:  # a receipt problem must not break the result
+                log.error("receipt_failed match=%s %s", done["_id"], err)
         match = done or db.matches.find_one({"_id": match["_id"]})
     return match
 
@@ -430,6 +492,35 @@ def get_match(match_id):
     if not match:
         raise ApiError(404, "match_not_found")
     return jsonify(public(settle(match)))
+
+
+@app.get("/match/<match_id>/receipt")
+def get_receipt(match_id):
+    """Decrypt the finished match receipt with the server's ML-KEM private key."""
+    match = db.matches.find_one({"_id": match_id})
+    if not match:
+        raise ApiError(404, "match_not_found")
+    match = settle(match)
+    if match["status"] != "finished":
+        raise ApiError(409, "receipt_not_ready")
+    if "receipt" not in match:
+        try:
+            seal_receipt(match)
+        except Exception as err:
+            log.error("receipt_failed match=%s %s", match_id, err)
+            raise ApiError(500, "receipt_unreadable") from None
+        match = db.matches.find_one({"_id": match_id})
+    try:
+        receipt = open_receipt(match)
+    except Exception as err:
+        log.error("receipt_unreadable match=%s %s", match_id, err)
+        raise ApiError(500, "receipt_unreadable") from None
+    blob = match["receipt"]
+    return jsonify(receipt=receipt, protection={
+        "algorithm": blob["alg"],
+        "kem_ciphertext_bytes": len(base64.b64decode(blob["ct"])),
+        "receipt_ciphertext_bytes": len(base64.b64decode(blob["data"])),
+    })
 
 
 def match_and_slot(match_id, data):

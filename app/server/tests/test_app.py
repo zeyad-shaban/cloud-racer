@@ -235,7 +235,8 @@ def test_burst_progress_is_rejected(client, caplog):
     assert client.post(f"/match/{a['id']}/progress", json={"token": a["token"], "taps": 2}).status_code == 403
     time.sleep(1.05)
     assert submit(client, a, 5).status_code == 403
-    assert client.get("/players/ann").get_json()["coins"] == 5 * 0  # no coins for a flagged score
+    assert client.get("/players/ann").status_code == 404  # no inventory, so no coins
+    assert client.get("/leaderboard").get_json() == {"leaderboard": []}
     assert submit(client, b, 5).status_code == 200
 
 

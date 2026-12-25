@@ -1,6 +1,7 @@
 """Runs against a real MongoDB and S3 store, in a throwaway database."""
 import base64
 import io
+import json
 import os
 import sys
 import time
@@ -12,6 +13,10 @@ os.environ.update(MONGO_DB="cloudracer_test", COUNTDOWN_SECONDS="0",
 sys.path.insert(0, str(Path(__file__).parents[1]))
 
 import pytest
+from cryptography.hazmat.primitives import hashes
+from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+from cryptography.hazmat.primitives.kdf.hkdf import HKDF
+from kyber_py.ml_kem import ML_KEM_768
 from PIL import Image
 from pymongo import MongoClient
 
@@ -26,9 +31,21 @@ def client():
     api.db.client.drop_database("cloudracer_test")
 
 
+def envelope(client, username, password):
+    """Encrypt credentials the same way the browser does."""
+    key = client.get("/auth/pqc-key").get_json()
+    assert key["algorithm"] == "ML-KEM-768"
+    secret, ct = ML_KEM_768.encaps(base64.b64decode(key["public_key"]))
+    aes = HKDF(algorithm=hashes.SHA256(), length=32, salt=None, info=b"tap-race login v1").derive(secret)
+    iv = os.urandom(12)
+    data = AESGCM(aes).encrypt(iv, json.dumps({"username": username, "password": password}).encode(), None)
+    return {"pqc": {"alg": "ML-KEM-768 + AES-256-GCM", "ct": base64.b64encode(ct).decode(),
+                    "iv": base64.b64encode(iv).decode(), "data": base64.b64encode(data).decode()}}
+
+
 def auth(client, name="ann"):
     """Register a player and return their login header."""
-    r = client.post("/auth/register", json={"username": name, "password": "password1"})
+    r = client.post("/auth/register", json=envelope(client, name, "password1"))
     assert r.status_code == 201
     return {"Authorization": f"Bearer {r.get_json()['token']}"}
 
@@ -66,7 +83,7 @@ def test_score_endpoint_is_gone(client):
 
 @pytest.mark.parametrize("name", ["", "a b", "<b>", "x" * 21, {"$gt": ""}, None, "ann\n"])
 def test_bad_player_names(client, name):
-    r = client.post("/auth/register", json={"username": name, "password": "password1"})
+    r = client.post("/auth/register", json=envelope(client, name, "password1"))
     assert r.status_code == 400
 
 
@@ -164,9 +181,9 @@ def test_database_down_is_503_but_alive(client, monkeypatch):
 
 def test_login_and_logout(client):
     auth(client, "Ann")
-    login = lambda name, pw: client.post("/auth/login", json={"username": name, "password": pw})
-    assert client.post("/auth/register", json={"username": "ANN", "password": "password2"}).status_code == 409
-    assert client.post("/auth/register", json={"username": "bob", "password": "short"}).status_code == 400
+    login = lambda name, pw: client.post("/auth/login", json=envelope(client, name, pw))
+    assert client.post("/auth/register", json=envelope(client, "ANN", "password2")).status_code == 409
+    assert client.post("/auth/register", json=envelope(client, "bob", "short")).status_code == 400
     assert login("Ann", "wrong-password").status_code == login("nobody", "password1").status_code == 401
     r = login("ann", "password1").get_json()
     assert r["user"] == {
@@ -228,26 +245,23 @@ def test_storage_down_is_503(client, monkeypatch):
     assert client.get("/me", headers=headers).get_json()["avatar"] is None
 
 
-def test_match_receipt_is_encrypted_and_decrypted(client):
-    a, b = start(client)
-    assert client.get(f"/match/{a['id']}/receipt").status_code == 409
-    assert client.get("/match/nope/receipt").status_code == 404
-    time.sleep(1.05)
-    assert submit(client, a, 10).status_code == 200
-    assert submit(client, b, 12).get_json()["status"] == "finished"
-    blob = api.db.matches.find_one({"_id": a["id"]})["receipt"]
-    assert blob["alg"] == "ML-KEM-768 + AES-256-GCM"
-    stored = base64.b64decode(blob["data"])
-    assert b"winner" not in stored and b"bob" not in stored
-    r = client.get(f"/match/{a['id']}/receipt")
-    assert r.status_code == 200
-    body = r.get_json()
-    assert body["receipt"] == {
-        "match_id": a["id"], "players": {"p1": "ann", "p2": "bob"},
-        "scores": {"p1": 10, "p2": 12}, "winner": "p2"}
-    assert body["protection"]["algorithm"] == "ML-KEM-768 + AES-256-GCM"
-    assert body["protection"]["kem_ciphertext_bytes"] == 1088
-    assert len(base64.b64decode(api.db.matches.find_one({"_id": a["id"]})["receipt"]["ct"])) == 1088
+def test_pqc_key_and_login_envelope(client):
+    first = client.get("/auth/pqc-key").get_json()
+    assert first["algorithm"] == "ML-KEM-768"
+    assert len(base64.b64decode(first["public_key"])) == 1184
+    assert client.get("/auth/pqc-key").get_json()["public_key"] == first["public_key"]
+    plain = client.post("/auth/register", json={"username": "ann", "password": "password1"})
+    assert (plain.status_code, plain.get_json()) == (400, {"error": "pqc_required"})
+    bad = client.post("/auth/register", json={"pqc": {"alg": "ML-KEM-768 + AES-256-GCM"}})
+    assert (bad.status_code, bad.get_json()) == (400, {"error": "invalid_envelope"})
+    good = envelope(client, "ann", "password1")
+    assert "password1" not in json.dumps(good)
+    r = client.post("/auth/register", json=good)
+    assert r.status_code == 201
+    assert client.post("/auth/login", json=envelope(client, "ann", "password1")).status_code == 200
+    tampered = envelope(client, "ann", "password1")
+    tampered["pqc"]["data"] = base64.b64encode(b"x" * 32).decode()
+    assert client.post("/auth/login", json=tampered).status_code == 400
 
 
 def test_burst_progress_is_rejected(client, caplog):

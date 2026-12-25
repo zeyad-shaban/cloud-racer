@@ -30,8 +30,9 @@ S3_REGION = os.environ.get("S3_REGION", "us-east-1")
 S3_ENDPOINT_URL = os.environ.get("S3_ENDPOINT_URL") or None  # empty means real AWS S3
 WAITING_TTL_SECONDS = 10  # a waiting player who stops polling is dropped
 
-MAX_SCORE = 100_000
 MAX_TAPS = int(ROUND_SECONDS * 30)  # nobody taps faster than 30/s
+TAPS_PER_SECOND = MAX_TAPS / ROUND_SECONDS
+TAP_BURST = 10  # small slack for a slow first report or network jitter
 POINTS_PER_TAP = 100
 WIN_COINS = 50
 DEFAULT_SKIN = "rookie-red"  # everyone owns it
@@ -172,15 +173,25 @@ def clean_image(stream):
     return out.getvalue()
 
 
+def cheat(player, field, value, reason):
+    log.warning("cheat_suspected player=%s %s=%s ip=%s reason=%s", player, field, value,
+                request.headers.get("CF-Connecting-IP", request.remote_addr), reason)
+
+
 def checked_int(value, limit, player, field):
     """Malformed values are a 400; well-formed but impossible ones are cheating."""
     if type(value) is not int:  # bool is an int subclass, so isinstance is not enough
         raise ApiError(400, f"invalid_{field}")
     if not 0 <= value <= limit:
-        log.warning("cheat_suspected player=%s %s=%s ip=%s", player, field, value,
-                    request.headers.get("CF-Connecting-IP", request.remote_addr))
+        cheat(player, field, value, "over_limit")
         raise ApiError(403, "cheat_suspected")
     return value
+
+
+def tap_cap(match, now):
+    """Most taps a player could have made since the round started."""
+    elapsed = max(0.0, min(now, match["ends_at"]) - match["starts_at"])
+    return int(elapsed * TAPS_PER_SECOND) + TAP_BURST
 
 
 def add_coins(player, coins):
@@ -352,15 +363,6 @@ def get_avatar(player_id):
     }
 
 
-@app.post("/score")
-def post_score():
-    player = current_user()["name"]
-    data = body()
-    score = checked_int(data.get("score"), MAX_SCORE, player, "score")
-    record_score(player, score)
-    return jsonify(player=player, score=score), 201
-
-
 @app.get("/leaderboard")
 def leaderboard():
     rows = list(db.leaderboard.find().sort([("score", DESCENDING), ("updated_at", 1)]).limit(10))
@@ -447,13 +449,27 @@ def progress(match_id):
     """Share a live tap count and get the opponent's. Never affects the result."""
     data = body()
     match, slot = match_and_slot(match_id, data)
-    taps = checked_int(data.get("taps"), MAX_TAPS, match["players"][slot], "taps")
+    player = match["players"][slot]
+    taps = checked_int(data.get("taps"), MAX_TAPS, player, "taps")
+    now = time.time()
+    if match["status"] != "active" or now < match["starts_at"]:
+        raise ApiError(409, "round_not_running")
+    if match.get("cheating", {}).get(slot):
+        raise ApiError(403, "cheat_suspected")
+    if taps > tap_cap(match, now):
+        db.matches.update_one({"_id": match_id}, {"$set": {f"cheating.{slot}": True}})
+        cheat(player, "taps", taps, "burst")
+        raise ApiError(403, "cheat_suspected")
     updated = db.matches.find_one_and_update(
-        {"_id": match_id, "status": "active", "starts_at": {"$lte": time.time()}},
+        {"_id": match_id, "status": "active", "starts_at": {"$lte": now},
+         f"cheating.{slot}": {"$ne": True}},
         {"$max": {f"progress.{slot}": taps}},  # $max: late requests can't move a car back
         return_document=ReturnDocument.AFTER,
     )
     if not updated:
+        fresh = db.matches.find_one({"_id": match_id}) or {}
+        if fresh.get("cheating", {}).get(slot):
+            raise ApiError(403, "cheat_suspected")
         raise ApiError(409, "round_not_running")
     return jsonify(public(updated))
 
@@ -470,12 +486,20 @@ def submit(match_id):
         raise ApiError(409, "already_submitted")
     if time.time() > match.get("ends_at", 0) + GRACE_SECONDS:
         raise ApiError(409, "round_closed")
+    if match.get("cheating", {}).get(slot):
+        cheat(player, "taps", taps, "burst")
+        raise ApiError(403, "cheat_suspected")
     updated = db.matches.find_one_and_update(
-        {"_id": match_id, "status": "active", f"taps.{slot}": {"$exists": False}},
+        {"_id": match_id, "status": "active", f"taps.{slot}": {"$exists": False},
+         f"cheating.{slot}": {"$ne": True}},
         {"$set": {f"taps.{slot}": taps}},
         return_document=ReturnDocument.AFTER,
     )
     if not updated:
+        fresh = db.matches.find_one({"_id": match_id}) or {}
+        if fresh.get("cheating", {}).get(slot):
+            cheat(player, "taps", taps, "burst")
+            raise ApiError(403, "cheat_suspected")
         raise ApiError(409, "already_submitted")
     record_score(player, taps * POINTS_PER_TAP)
     add_coins(player, taps)

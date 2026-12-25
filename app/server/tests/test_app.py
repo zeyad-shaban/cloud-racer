@@ -59,11 +59,8 @@ def test_health(client):
     assert (r.status_code, r.get_json()) == (200, {"status": "ok"})
 
 
-@pytest.mark.parametrize("score,status", [
-    (0, 201), (100_000, 201), (100_001, 403), (-1, 403), ("5", 400), (1.5, 400), (True, 400), (None, 400),
-])
-def test_score_validation(client, score, status):
-    assert client.post("/score", headers=auth(client), json={"score": score}).status_code == status
+def test_score_endpoint_is_gone(client):
+    assert client.post("/score", headers=auth(client), json={"score": 5}).status_code == 404
 
 
 @pytest.mark.parametrize("name", ["", "a b", "<b>", "x" * 21, {"$gt": ""}, None, "ann\n"])
@@ -72,17 +69,18 @@ def test_bad_player_names(client, name):
     assert r.status_code == 400
 
 
-def test_cheat_is_logged_and_not_recorded(client, caplog):
-    client.post("/score", headers=auth(client, "eve"), json={"score": 999_999})
-    assert "cheat_suspected player=eve" in caplog.text
+def test_impossible_taps_are_logged_and_not_recorded(client, caplog):
+    a, b = start(client)
+    assert submit(client, a, 999_999).status_code == 403
+    assert "cheat_suspected player=ann taps=999999" in caplog.text
     assert client.get("/leaderboard").get_json() == {"leaderboard": []}
 
 
 def test_leaderboard_top_10_best_score_only(client):
     for i in range(12):
-        login = auth(client, f"p{i}")
-        client.post("/score", headers=login, json={"score": i * 10})
-    client.post("/score", headers=login, json={"score": 1})
+        auth(client, f"p{i}")
+        api.record_score(f"p{i}", i * 10)
+    api.record_score("p11", 1)
     rows = client.get("/leaderboard").get_json()["leaderboard"]
     assert [r["player"] for r in rows] == [f"p{i}" for i in range(11, 1, -1)]
     assert rows[0] == {"rank": 1, "player": "p11", "score": 110, "avatar": None}
@@ -187,7 +185,7 @@ def test_expired_session(client):
 
 
 @pytest.mark.parametrize("method,path", [
-    ("post", "/score"), ("post", "/match"), ("get", "/me"), ("put", "/me/avatar"),
+    ("post", "/match"), ("get", "/me"), ("put", "/me/avatar"),
     ("post", "/me/skins"), ("put", "/me/skin")])
 def test_login_required(client, method, path):
     assert getattr(client, method)(path).status_code == 401
@@ -206,7 +204,7 @@ def test_avatar_upload(client):
     assert second != first
     match = client.post("/match", headers=headers).get_json()
     assert match["avatars"] == {"p1": second}
-    client.post("/score", headers=headers, json={"score": 5})
+    api.record_score("ann", 5)
     assert client.get("/leaderboard").get_json()["leaderboard"][0]["avatar"] == second
 
 
@@ -229,10 +227,16 @@ def test_storage_down_is_503(client, monkeypatch):
     assert client.get("/me", headers=headers).get_json()["avatar"] is None
 
 
-def test_score_endpoint_gives_no_coins(client):
-    headers = auth(client)
-    client.post("/score", headers=headers, json={"score": 100_000})
-    assert client.get("/me", headers=headers).get_json()["coins"] == 0
+def test_burst_progress_is_rejected(client, caplog):
+    a, b = start(client)
+    r = client.post(f"/match/{a['id']}/progress", json={"token": a["token"], "taps": 25})
+    assert (r.status_code, r.get_json()) == (403, {"error": "cheat_suspected"})
+    assert "cheat_suspected player=ann taps=25" in caplog.text and "reason=burst" in caplog.text
+    assert client.post(f"/match/{a['id']}/progress", json={"token": a["token"], "taps": 2}).status_code == 403
+    time.sleep(1.05)
+    assert submit(client, a, 5).status_code == 403
+    assert client.get("/players/ann").get_json()["coins"] == 5 * 0  # no coins for a flagged score
+    assert submit(client, b, 5).status_code == 200
 
 
 def test_cannot_race_yourself(client):
